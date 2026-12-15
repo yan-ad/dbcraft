@@ -5,8 +5,11 @@ use dbcraft::{
 };
 use gpui_kit::{
     assets::IconName,
-    component::input::{Editor, EditorState, InputState},
     component::tooltip::Tooltip,
+    component::{
+        Icon,
+        input::{Editor, EditorState, InputState},
+    },
     prelude::*,
     *,
 };
@@ -21,7 +24,18 @@ use std::{
 
 actions!(
     dbcraft,
-    [RunQuery, NewConsole, CloseTab, ToggleExplorer, SearchEverywhere, OpenSettings, Cancel, Quit]
+    [
+        RunQuery,
+        NewConsole,
+        CloseTab,
+        ToggleExplorer,
+        SearchEverywhere,
+        OpenSettings,
+        RefreshSelected,
+        OpenProperties,
+        Cancel,
+        Quit
+    ]
 );
 
 const TITLE_BAR_HEIGHT: f32 = 40.;
@@ -37,6 +51,16 @@ pub enum Act {
     ConfirmRemove(u64),
     RefreshSource(u64),
     RefreshAll,
+    ToggleActive(u64),
+    LocateActive,
+    ExpandAll,
+    CollapseAll,
+    RenameObject(u64, String),
+    DropObject(u64, String),
+    ConfirmDrop(u64, String),
+    CopyDdl(u64, String),
+    RefreshSelected,
+    OpenProperties,
     RevealSource(u64),
     NewConsole(Option<u64>),
     OpenTable(u64, String),
@@ -80,17 +104,43 @@ pub struct MenuItem {
     pub checked: Option<bool>,
     pub icon: Option<IconName>,
     pub separator: bool,
+    pub children: Vec<MenuItem>,
 }
 
 impl MenuItem {
     pub fn new(label: impl Into<SharedString>, act: Act) -> Self {
-        Self { label: label.into(), act: Some(act), shortcut: "", checked: None, icon: None, separator: false }
+        Self {
+            label: label.into(),
+            act: Some(act),
+            shortcut: "",
+            checked: None,
+            icon: None,
+            separator: false,
+            children: Vec::new(),
+        }
     }
     pub fn header(label: impl Into<SharedString>) -> Self {
-        Self { label: label.into(), act: None, shortcut: "", checked: None, icon: None, separator: false }
+        Self {
+            label: label.into(),
+            act: None,
+            shortcut: "",
+            checked: None,
+            icon: None,
+            separator: false,
+            children: Vec::new(),
+        }
+    }
+    pub fn sub(label: impl Into<SharedString>, children: Vec<MenuItem>) -> Self {
+        Self {
+            children,
+            ..Self::header(label)
+        }
     }
     pub fn sep() -> Self {
-        Self { separator: true, ..Self::header("") }
+        Self {
+            separator: true,
+            ..Self::header("")
+        }
     }
     pub fn checked(mut self, value: bool) -> Self {
         self.checked = Some(value);
@@ -109,6 +159,7 @@ impl MenuItem {
 pub struct Menu {
     pub pos: Point<Pixels>,
     pub items: Vec<MenuItem>,
+    pub open_sub: Option<usize>,
 }
 
 pub struct DsForm {
@@ -131,7 +182,16 @@ pub enum Modal {
     Settings,
     Keymap,
     Notifications,
-    Confirm { message: String, confirm_label: &'static str, act: Act },
+    Confirm {
+        message: String,
+        confirm_label: &'static str,
+        act: Act,
+    },
+    Rename {
+        source: u64,
+        old: String,
+        input: Entity<InputState>,
+    },
 }
 
 pub struct Note {
@@ -185,7 +245,9 @@ impl QueryTab {
 
     /// Row indexes in display order (applies the header sort).
     pub fn order(&self) -> Vec<usize> {
-        let Some(result) = &self.result else { return Vec::new() };
+        let Some(result) = &self.result else {
+            return Vec::new();
+        };
         let mut order: Vec<usize> = (0..result.rows.len()).collect();
         if let Some((column, ascending)) = self.sort {
             order.sort_by(|&a, &b| {
@@ -199,7 +261,11 @@ impl QueryTab {
                         _ => x.to_lowercase().cmp(&y.to_lowercase()),
                     },
                 };
-                if ascending { ordering } else { ordering.reverse() }
+                if ascending {
+                    ordering
+                } else {
+                    ordering.reverse()
+                }
             });
         }
         order
@@ -207,6 +273,7 @@ impl QueryTab {
 }
 
 pub enum Load {
+    Inactive,
     Loading,
     Ready,
     Failed(String),
@@ -259,11 +326,23 @@ impl Workspace {
         let next_source_id = configs.iter().map(|c| c.id).max().unwrap_or(0) + 1;
         let expanded = configs
             .iter()
-            .flat_map(|c| [format!("ds:{}", c.id), format!("ds:{}/main", c.id), format!("ds:{}/tables", c.id)])
+            .flat_map(|c| {
+                [
+                    format!("ds:{}", c.id),
+                    format!("ds:{}/main", c.id),
+                    format!("ds:{}/tables", c.id),
+                ]
+            })
             .collect();
         let sources = configs
             .into_iter()
-            .map(|cfg| Source { cfg, conn: None, schema: Vec::new(), load: Load::Loading, generation: 0 })
+            .map(|cfg| Source {
+                cfg,
+                conn: None,
+                schema: Vec::new(),
+                load: Load::Loading,
+                generation: 0,
+            })
             .collect::<Vec<_>>();
         let focus = cx.focus_handle();
         focus.focus(window, cx);
@@ -300,7 +379,12 @@ impl Workspace {
         for id in ids {
             workspace.connect(id, cx);
         }
-        if let Some(demo) = workspace.sources.iter().find(|s| s.cfg.path.is_none()).map(|s| s.cfg.id) {
+        if let Some(demo) = workspace
+            .sources
+            .iter()
+            .find(|s| s.cfg.path.is_none())
+            .map(|s| s.cfg.id)
+        {
             workspace.new_console(Some(demo), Some(db::DEFAULT_SQL), window, cx);
         }
         workspace
@@ -315,7 +399,12 @@ impl Workspace {
     pub fn current_source(&self) -> Option<u64> {
         self.selected_source
             .filter(|id| self.source(*id).is_some())
-            .or_else(|| self.tabs.get(self.active).map(|t| t.source).filter(|id| self.source(*id).is_some()))
+            .or_else(|| {
+                self.tabs
+                    .get(self.active)
+                    .map(|t| t.source)
+                    .filter(|id| self.source(*id).is_some())
+            })
             .or_else(|| self.sources.first().map(|s| s.cfg.id))
     }
 
@@ -336,7 +425,9 @@ impl Workspace {
 
     /// (Re)connects a data source in the background and reads its schema.
     pub fn connect(&mut self, id: u64, cx: &mut Context<Self>) {
-        let Some(source) = self.sources.iter_mut().find(|s| s.cfg.id == id) else { return };
+        let Some(source) = self.sources.iter_mut().find(|s| s.cfg.id == id) else {
+            return;
+        };
         source.generation += 1;
         source.load = Load::Loading;
         source.conn = None;
@@ -350,7 +441,9 @@ impl Workspace {
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
-                let Some(source) = this.sources.iter_mut().find(|s| s.cfg.id == id) else { return };
+                let Some(source) = this.sources.iter_mut().find(|s| s.cfg.id == id) else {
+                    return;
+                };
                 if source.generation != generation {
                     return;
                 }
@@ -370,8 +463,12 @@ impl Workspace {
                 if let Some(error) = failure {
                     this.notify(format!("Cannot connect to \"{name}\": {error}"), true, cx);
                 }
-                let waiting: Vec<usize> =
-                    this.tabs.iter().filter(|t| t.source == id && t.run_when_ready).map(|t| t.id).collect();
+                let waiting: Vec<usize> = this
+                    .tabs
+                    .iter()
+                    .filter(|t| t.source == id && t.run_when_ready)
+                    .map(|t| t.id)
+                    .collect();
                 for tab in waiting {
                     this.run_tab(tab, cx);
                 }
@@ -412,8 +509,18 @@ impl Workspace {
 
     pub fn add_source(&mut self, cfg: DataSource, cx: &mut Context<Self>) {
         let id = cfg.id;
-        self.sources.push(Source { cfg, conn: None, schema: Vec::new(), load: Load::Loading, generation: 0 });
-        for key in [format!("ds:{id}"), format!("ds:{id}/main"), format!("ds:{id}/tables")] {
+        self.sources.push(Source {
+            cfg,
+            conn: None,
+            schema: Vec::new(),
+            load: Load::Loading,
+            generation: 0,
+        });
+        for key in [
+            format!("ds:{id}"),
+            format!("ds:{id}/main"),
+            format!("ds:{id}/tables"),
+        ] {
             self.expanded.insert(key);
         }
         self.save_sources(cx);
@@ -421,7 +528,9 @@ impl Workspace {
     }
 
     pub fn remove_source(&mut self, id: u64, cx: &mut Context<Self>) {
-        let Some(position) = self.sources.iter().position(|s| s.cfg.id == id) else { return };
+        let Some(position) = self.sources.iter().position(|s| s.cfg.id == id) else {
+            return;
+        };
         let removed = self.sources.remove(position);
         self.tabs.retain(|t| t.source != id);
         self.active = self.active.min(self.tabs.len().saturating_sub(1));
@@ -433,14 +542,21 @@ impl Workspace {
             self.selected_table = None;
         }
         self.save_sources(cx);
-        self.notify(format!("Data source \"{}\" removed", removed.cfg.name), false, cx);
+        self.notify(
+            format!("Data source \"{}\" removed", removed.cfg.name),
+            false,
+            cx,
+        );
     }
 
     // ---- notifications --------------------------------------------------------
 
     pub fn notify(&mut self, text: impl Into<String>, error: bool, cx: &mut Context<Self>) {
         let text = text.into();
-        self.notes.push(Note { text: text.clone(), error });
+        self.notes.push(Note {
+            text: text.clone(),
+            error,
+        });
         self.unread = true;
         self.toast_seq += 1;
         let seq = self.toast_seq;
@@ -470,7 +586,11 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> usize {
         let sql = sql.to_owned();
-        let editor = cx.new(|cx| EditorState::new(window, cx).language("sql").default_value(sql));
+        let editor = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .language("sql")
+                .default_value(sql)
+        });
         let id = self.next_tab_id;
         self.next_tab_id += 1;
         self.tabs.push(QueryTab {
@@ -495,7 +615,13 @@ impl Workspace {
         id
     }
 
-    pub fn new_console(&mut self, source: Option<u64>, sql: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn new_console(
+        &mut self,
+        source: Option<u64>,
+        sql: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(source) = source.or_else(|| self.current_source()) else {
             self.open_ds_form(None, window, cx);
             return;
@@ -506,30 +632,65 @@ impl Workspace {
             n => format!("console_{}", n - 1),
         };
         let run = sql.is_some();
-        let id = self.push_tab(title, TabKind::Console, source, sql.unwrap_or(""), window, cx);
+        let id = self.push_tab(
+            title,
+            TabKind::Console,
+            source,
+            sql.unwrap_or(""),
+            window,
+            cx,
+        );
         if run {
             self.run_tab(id, cx);
         }
     }
 
-    pub fn open_table(&mut self, source: u64, name: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(index) =
-            self.tabs.iter().position(|t| t.kind == TabKind::Table && t.title == name && t.source == source)
+    pub fn open_table(
+        &mut self,
+        source: u64,
+        name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(index) = self
+            .tabs
+            .iter()
+            .position(|t| t.kind == TabKind::Table && t.title == name && t.source == source)
         {
             self.activate(index, cx);
             return;
         }
-        let id = self.push_tab(name.to_owned(), TabKind::Table, source, &format!("SELECT *\nFROM \"{name}\";"), window, cx);
+        let id = self.push_tab(
+            name.to_owned(),
+            TabKind::Table,
+            source,
+            &format!("SELECT *\nFROM \"{name}\";"),
+            window,
+            cx,
+        );
         self.run_tab(id, cx);
     }
 
-    pub fn open_ddl(&mut self, source: u64, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open_ddl(
+        &mut self,
+        source: u64,
+        name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let title = format!("{name} [DDL]");
-        if let Some(index) = self.tabs.iter().position(|t| t.title == title && t.source == source) {
+        if let Some(index) = self
+            .tabs
+            .iter()
+            .position(|t| t.title == title && t.source == source)
+        {
             self.activate(index, cx);
             return;
         }
-        let Some(ddl) = self.source(source).and_then(|s| s.schema.iter().find(|t| t.name == name)).map(|t| t.ddl.clone())
+        let Some(ddl) = self
+            .source(source)
+            .and_then(|s| s.schema.iter().find(|t| t.name == name))
+            .map(|t| t.ddl.clone())
         else {
             return;
         };
@@ -543,7 +704,9 @@ impl Workspace {
     }
 
     pub fn close_tab(&mut self, id: usize, cx: &mut Context<Self>) {
-        let Some(index) = self.tabs.iter().position(|t| t.id == id) else { return };
+        let Some(index) = self.tabs.iter().position(|t| t.id == id) else {
+            return;
+        };
         self.tabs.remove(index);
         if self.active > index || self.active >= self.tabs.len() {
             self.active = self.active.saturating_sub(1);
@@ -559,12 +722,20 @@ impl Workspace {
     }
 
     pub fn run_tab(&mut self, id: usize, cx: &mut Context<Self>) {
-        let Some(index) = self.tabs.iter().position(|t| t.id == id) else { return };
-        let (source_id, kind, running) = (self.tabs[index].source, self.tabs[index].kind, self.tabs[index].running);
+        let Some(index) = self.tabs.iter().position(|t| t.id == id) else {
+            return;
+        };
+        let (source_id, kind, running) = (
+            self.tabs[index].source,
+            self.tabs[index].kind,
+            self.tabs[index].running,
+        );
         if running || kind == TabKind::Ddl {
             return;
         }
-        let state = self.source(source_id).map(|s| (s.conn.clone(), matches!(s.load, Load::Loading)));
+        let state = self
+            .source(source_id)
+            .map(|s| (s.conn.clone(), matches!(s.load, Load::Loading)));
         let conn = match state {
             None => return,
             Some((Some(conn), _)) => conn,
@@ -573,14 +744,22 @@ impl Workspace {
                 return;
             }
             Some((None, false)) => {
-                self.notify("This data source is not connected. Refresh it in the Database Explorer.", true, cx);
+                self.notify(
+                    "This data source is not connected. Refresh it in the Database Explorer.",
+                    true,
+                    cx,
+                );
                 return;
             }
         };
         let limits = self.settings.limits();
         let tab = &mut self.tabs[index];
         let selection = tab.editor.read(cx).selected_value().to_string();
-        let sql = if selection.trim().is_empty() { tab.editor.read(cx).value().to_string() } else { selection };
+        let sql = if selection.trim().is_empty() {
+            tab.editor.read(cx).value().to_string()
+        } else {
+            selection
+        };
         let manual = tab.manual_tx;
         tab.running = true;
         tab.run_when_ready = false;
@@ -614,7 +793,11 @@ impl Workspace {
                                     result.rows.len(),
                                     if result.rows.len() == 1 { "" } else { "s" },
                                     (result.elapsed.as_secs_f64() * 1000.).max(1.),
-                                    if result.truncated { " (limited by the row limit in Settings)" } else { "" },
+                                    if result.truncated {
+                                        " (limited by the row limit in Settings)"
+                                    } else {
+                                        ""
+                                    },
                                 ),
                             });
                             tab.result = Some(result);
@@ -625,13 +808,20 @@ impl Workspace {
                             tab.log.push(LogLine {
                                 ok: true,
                                 sql: first_line,
-                                message: format!("{message} in {:.0} ms", (elapsed.as_secs_f64() * 1000.).max(1.)),
+                                message: format!(
+                                    "{message} in {:.0} ms",
+                                    (elapsed.as_secs_f64() * 1000.).max(1.)
+                                ),
                             });
                             tab.view = ResultView::Output;
                             changed_schema = true;
                         }
                         Err(error) => {
-                            tab.log.push(LogLine { ok: false, sql: first_line, message: error });
+                            tab.log.push(LogLine {
+                                ok: false,
+                                sql: first_line,
+                                message: error,
+                            });
                             tab.view = ResultView::Output;
                         }
                     }
@@ -646,9 +836,13 @@ impl Workspace {
     }
 
     pub fn finish_tx(&mut self, commit: bool, cx: &mut Context<Self>) {
-        let Some(tab) = self.tabs.get(self.active) else { return };
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
         let (id, source) = (tab.id, tab.source);
-        let Some(conn) = self.source(source).and_then(|s| s.conn.clone()) else { return };
+        let Some(conn) = self.source(source).and_then(|s| s.conn.clone()) else {
+            return;
+        };
         let task = cx.background_executor().spawn(async move {
             let guard = conn.lock().unwrap_or_else(|e| e.into_inner());
             let result = db::finish_transaction(&guard, commit);
@@ -661,13 +855,131 @@ impl Workspace {
                     tab.in_tx = in_tx;
                 }
                 match result {
-                    Ok(()) => this.notify(if commit { "Transaction committed" } else { "Transaction rolled back" }, false, cx),
+                    Ok(()) => this.notify(
+                        if commit {
+                            "Transaction committed"
+                        } else {
+                            "Transaction rolled back"
+                        },
+                        false,
+                        cx,
+                    ),
                     Err(error) => this.notify(format!("Transaction failed: {error}"), true, cx),
                 }
                 this.refresh_source(source, cx);
             });
         })
         .detach();
+    }
+
+    pub fn disconnect(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(source) = self.sources.iter_mut().find(|s| s.cfg.id == id) else {
+            return;
+        };
+        source.generation += 1;
+        source.conn = None;
+        source.schema.clear();
+        source.load = Load::Inactive;
+        let name = source.cfg.name.clone();
+        for tab in self.tabs.iter_mut().filter(|t| t.source == id) {
+            tab.in_tx = false;
+        }
+        self.notify(format!("Data source \"{name}\" deactivated"), false, cx);
+    }
+
+    pub fn object_kind_word(&self, source: u64, name: &str) -> &'static str {
+        match self
+            .source(source)
+            .and_then(|s| s.schema.iter().find(|t| t.name == name))
+            .map(|t| t.kind)
+        {
+            Some(ObjectKind::View) => "view",
+            _ => "table",
+        }
+    }
+
+    /// Runs one statement on a source in the background, then refreshes its schema.
+    pub fn exec_on_source(
+        &mut self,
+        source: u64,
+        sql: String,
+        success: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(conn) = self.source(source).and_then(|s| s.conn.clone()) else {
+            self.notify("This data source is not connected.", true, cx);
+            return;
+        };
+        let limits = self.settings.limits();
+        let task = cx.background_executor().spawn(async move {
+            let guard = conn.lock().unwrap_or_else(|e| e.into_inner());
+            db::run(&guard, &sql, limits, false).map(|_| ())
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(()) => this.notify(success, false, cx),
+                    Err(error) => this.notify(error, true, cx),
+                }
+                this.refresh_source(source, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Every expandable node key, used by "Expand All".
+    fn all_tree_keys(&self) -> Vec<String> {
+        let mut keys = Vec::new();
+        for source in &self.sources {
+            let id = source.cfg.id;
+            keys.extend([
+                format!("ds:{id}"),
+                format!("ds:{id}/main"),
+                format!("ds:{id}/tables"),
+                format!("ds:{id}/views"),
+            ]);
+            for table in &source.schema {
+                let key = format!("t:{id}:{}", table.name);
+                keys.extend(
+                    ["columns", "keys", "indexes", "fks"].map(|folder| format!("{key}/{folder}")),
+                );
+                keys.push(key);
+            }
+        }
+        keys
+    }
+
+    /// Selects the object shown in the active tab, like DataGrip's "Select Opened Object".
+    fn locate_active(&mut self) {
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
+        let source = tab.source;
+        let name = tab.title.trim_end_matches(" [DDL]").to_owned();
+        let Some(kind) = self
+            .source(source)
+            .and_then(|s| s.schema.iter().find(|t| t.name == name))
+            .map(|t| t.kind)
+        else {
+            self.selected_source = Some(source);
+            self.selected_node = Some(format!("ds:{source}"));
+            return;
+        };
+        let folder = if kind == ObjectKind::View {
+            "views"
+        } else {
+            "tables"
+        };
+        self.show_explorer = true;
+        for key in [
+            format!("ds:{source}"),
+            format!("ds:{source}/main"),
+            format!("ds:{source}/{folder}"),
+        ] {
+            self.expanded.insert(key);
+        }
+        self.select(format!("t:{source}:{name}"), source, Some(name));
     }
 
     // ---- selection --------------------------------------------------------------
@@ -687,7 +999,11 @@ impl Workspace {
     // ---- menus ------------------------------------------------------------------
 
     pub fn open_menu(&mut self, pos: Point<Pixels>, items: Vec<MenuItem>, cx: &mut Context<Self>) {
-        self.menu = Some(Menu { pos, items });
+        self.menu = Some(Menu {
+            pos,
+            items,
+            open_sub: None,
+        });
         cx.notify();
     }
 
@@ -703,7 +1019,10 @@ impl Workspace {
         })
     }
 
-    pub fn on_act(cx: &mut Context<Self>, act: Act) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+    pub fn on_act(
+        cx: &mut Context<Self>,
+        act: Act,
+    ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
         cx.listener(move |this, _, window, cx| this.do_act(act.clone(), window, cx))
     }
 
@@ -711,8 +1030,11 @@ impl Workspace {
         vec![
             MenuItem::header("Project: default").icon(IconName::Folder),
             MenuItem::sep(),
-            MenuItem::new("Reveal Project in Finder", Act::RevealProject).icon(IconName::FolderOpen),
-            MenuItem::new("Settings…", Act::OpenSettings).key("⌘,").icon(IconName::Settings),
+            MenuItem::new("Reveal Project in Finder", Act::RevealProject)
+                .icon(IconName::FolderOpen),
+            MenuItem::new("Settings…", Act::OpenSettings)
+                .key("⌘,")
+                .icon(IconName::Settings),
             MenuItem::sep(),
             MenuItem::new("Quit DBCraft", Act::Quit).key("⌘Q"),
         ]
@@ -731,15 +1053,22 @@ impl Workspace {
                 MenuItem::new("Create Git Repository", Act::GitInit).icon(IconName::GitBranch),
             ],
         };
-        items.push(MenuItem::new("Reveal Project in Finder", Act::RevealProject).icon(IconName::FolderOpen));
+        items.push(
+            MenuItem::new("Reveal Project in Finder", Act::RevealProject)
+                .icon(IconName::FolderOpen),
+        );
         items
     }
 
     pub fn more_menu(&self) -> Vec<MenuItem> {
         vec![
-            MenuItem::new("Search Everywhere", Act::OpenSearch).key("⇧⌘A").icon(IconName::Search),
+            MenuItem::new("Search Everywhere", Act::OpenSearch)
+                .key("⇧⌘A")
+                .icon(IconName::Search),
             MenuItem::new("New Data Source…", Act::NewDataSource).icon(IconName::Database),
-            MenuItem::new("Settings…", Act::OpenSettings).key("⌘,").icon(IconName::Settings),
+            MenuItem::new("Settings…", Act::OpenSettings)
+                .key("⌘,")
+                .icon(IconName::Settings),
             MenuItem::new("Keyboard Shortcuts", Act::OpenKeymap),
             MenuItem::sep(),
             MenuItem::new("Reset Layout", Act::ResetLayout),
@@ -750,35 +1079,136 @@ impl Workspace {
     pub fn add_menu(&self) -> Vec<MenuItem> {
         vec![
             MenuItem::new("Data Source…", Act::NewDataSource).icon(IconName::Database),
-            MenuItem::new("Query Console", Act::NewConsole(None)).key("⌘T").icon(IconName::SquareTerminal),
+            MenuItem::new("Query Console", Act::NewConsole(None))
+                .key("⌘T")
+                .icon(IconName::SquareTerminal),
         ]
     }
 
     pub fn view_menu(&self) -> Vec<MenuItem> {
         vec![
-            MenuItem::new("Show Column Types", Act::ToggleColumnTypes).checked(self.settings.show_column_types),
-            MenuItem::new("Show System Tables", Act::ToggleSystemTables).checked(self.settings.show_system_tables),
+            MenuItem::new("Show Column Types", Act::ToggleColumnTypes)
+                .checked(self.settings.show_column_types),
+            MenuItem::new("Show System Tables", Act::ToggleSystemTables)
+                .checked(self.settings.show_system_tables),
         ]
     }
 
     pub fn source_menu(&self, id: u64) -> Vec<MenuItem> {
+        let inactive = self
+            .source(id)
+            .is_some_and(|s| matches!(s.load, Load::Inactive));
+        let name = self
+            .source(id)
+            .map(|s| s.cfg.name.clone())
+            .unwrap_or_default();
         vec![
-            MenuItem::new("New Query Console", Act::NewConsole(Some(id))).key("⌘T").icon(IconName::SquareTerminal),
-            MenuItem::new("Properties…", Act::EditDataSource(id)).icon(IconName::Settings),
+            MenuItem::new("Properties…", Act::EditDataSource(id))
+                .key("⌘;")
+                .icon(IconName::Settings2),
+            MenuItem::sub(
+                "New",
+                vec![
+                    MenuItem::new("Query Console", Act::NewConsole(Some(id)))
+                        .key("⇧⌘L")
+                        .icon(IconName::SquareTerminal),
+                    MenuItem::new("Data Source…", Act::NewDataSource).icon(IconName::Database),
+                ],
+            )
+            .icon(IconName::Plus),
+            MenuItem::sub(
+                "Copy/Paste",
+                vec![MenuItem::new("Copy Name", Act::CopyText(name)).icon(IconName::Copy)],
+            ),
+            MenuItem::new("Refresh", Act::RefreshSource(id))
+                .key("⌘R")
+                .icon(IconName::RefreshCw),
+            if inactive {
+                MenuItem::new("Activate", Act::ToggleActive(id)).icon(IconName::Plug)
+            } else {
+                MenuItem::new("Deactivate", Act::ToggleActive(id)).icon(IconName::Unplug)
+            },
             MenuItem::sep(),
-            MenuItem::new("Refresh", Act::RefreshSource(id)).icon(IconName::RefreshCw),
+            MenuItem::new("Rename…", Act::EditDataSource(id)),
             MenuItem::sep(),
             MenuItem::new("Remove Data Source…", Act::RemoveDataSource(id)).icon(IconName::Trash),
         ]
     }
 
-    pub fn table_menu(&self, source: u64, table: &str) -> Vec<MenuItem> {
+    pub fn schema_menu(&self, id: u64) -> Vec<MenuItem> {
         vec![
-            MenuItem::new("Open Table Data", Act::OpenTable(source, table.into())).icon(IconName::Table2),
-            MenuItem::new("Open DDL", Act::OpenDdl(source, table.into())).icon(IconName::CodeXml),
-            MenuItem::new("New Query Console", Act::NewConsole(Some(source))).icon(IconName::SquareTerminal),
+            MenuItem::sub(
+                "New",
+                vec![
+                    MenuItem::new("Query Console", Act::NewConsole(Some(id)))
+                        .key("⇧⌘L")
+                        .icon(IconName::SquareTerminal),
+                ],
+            )
+            .icon(IconName::Plus),
+            MenuItem::new("Refresh", Act::RefreshSource(id))
+                .key("⌘R")
+                .icon(IconName::RefreshCw),
+        ]
+    }
+
+    pub fn table_menu(&self, source: u64, table: &str) -> Vec<MenuItem> {
+        let is_view = self
+            .source(source)
+            .and_then(|s| s.schema.iter().find(|t| t.name == table))
+            .is_some_and(|t| t.kind == ObjectKind::View);
+        let mut items = vec![
+            MenuItem::sub(
+                "New",
+                vec![
+                    MenuItem::new("Query Console", Act::NewConsole(Some(source)))
+                        .key("⇧⌘L")
+                        .icon(IconName::SquareTerminal),
+                ],
+            )
+            .icon(IconName::Plus),
+            MenuItem::sub(
+                "Copy/Paste",
+                vec![
+                    MenuItem::new("Copy Name", Act::CopyText(table.into())).icon(IconName::Copy),
+                    MenuItem::new("Copy DDL", Act::CopyDdl(source, table.into())),
+                ],
+            ),
+            MenuItem::new("Refresh", Act::RefreshSource(source))
+                .key("⌘R")
+                .icon(IconName::RefreshCw),
             MenuItem::sep(),
-            MenuItem::new("Copy Name", Act::CopyText(table.into())).icon(IconName::Copy),
+        ];
+        if !is_view {
+            items
+                .push(MenuItem::new("Rename…", Act::RenameObject(source, table.into())).key("⇧F6"));
+            items.push(MenuItem::sep());
+        }
+        items.push(MenuItem::sub(
+            "Navigation",
+            vec![
+                MenuItem::new("Jump to Data", Act::OpenTable(source, table.into()))
+                    .icon(IconName::Table2),
+                MenuItem::new("Jump to DDL", Act::OpenDdl(source, table.into()))
+                    .icon(IconName::CodeXml),
+            ],
+        ));
+        items.push(MenuItem::sep());
+        items.push(
+            MenuItem::new("Drop…", Act::DropObject(source, table.into())).icon(IconName::Trash),
+        );
+        items
+    }
+
+    pub fn explorer_options_menu(&self) -> Vec<MenuItem> {
+        vec![
+            MenuItem::new("Expand All", Act::ExpandAll).icon(IconName::ChevronsUpDown),
+            MenuItem::new("Collapse All", Act::CollapseAll).icon(IconName::ChevronsDownUp),
+            MenuItem::sep(),
+            MenuItem::new("Show Column Types", Act::ToggleColumnTypes)
+                .checked(self.settings.show_column_types),
+            MenuItem::new("Show System Tables", Act::ToggleSystemTables)
+                .checked(self.settings.show_system_tables),
         ]
     }
 
@@ -801,8 +1231,16 @@ impl Workspace {
     pub fn tx_menu(&self) -> Vec<MenuItem> {
         let manual = self.tabs.get(self.active).is_some_and(|t| t.manual_tx);
         vec![
-            MenuItem::new("Auto (commit after each statement)", Act::SetTxManual(false)).checked(!manual),
-            MenuItem::new("Manual (commit or roll back yourself)", Act::SetTxManual(true)).checked(manual),
+            MenuItem::new(
+                "Auto (commit after each statement)",
+                Act::SetTxManual(false),
+            )
+            .checked(!manual),
+            MenuItem::new(
+                "Manual (commit or roll back yourself)",
+                Act::SetTxManual(true),
+            )
+            .checked(manual),
         ]
     }
 
@@ -816,7 +1254,9 @@ impl Workspace {
             Act::RemoveDataSource(id) => {
                 if let Some(name) = self.source(id).map(|s| s.cfg.name.clone()) {
                     self.modal = Some(Modal::Confirm {
-                        message: format!("Remove data source \"{name}\"? Its open tabs will be closed. Database files are not deleted."),
+                        message: format!(
+                            "Remove data source \"{name}\"? Its open tabs will be closed. Database files are not deleted."
+                        ),
                         confirm_label: "Remove",
                         act: Act::ConfirmRemove(id),
                     });
@@ -835,7 +1275,11 @@ impl Workspace {
             }
             Act::RevealSource(id) => {
                 self.show_explorer = true;
-                for key in [format!("ds:{id}"), format!("ds:{id}/main"), format!("ds:{id}/tables")] {
+                for key in [
+                    format!("ds:{id}"),
+                    format!("ds:{id}/main"),
+                    format!("ds:{id}/tables"),
+                ] {
                     self.expanded.insert(key);
                 }
                 self.select(format!("ds:{id}"), id, None);
@@ -848,7 +1292,11 @@ impl Workspace {
             Act::OpenDdl(source, name) => self.open_ddl(source, &name, window, cx),
             Act::CopyText(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
             Act::CopyCell(row, column) => {
-                let value = self.tabs.get(self.active).and_then(|t| t.result.as_ref()).and_then(|r| r.rows.get(row)?.get(column).cloned());
+                let value = self
+                    .tabs
+                    .get(self.active)
+                    .and_then(|t| t.result.as_ref())
+                    .and_then(|r| r.rows.get(row)?.get(column).cloned());
                 if let Some(value) = value {
                     cx.write_to_clipboard(ClipboardItem::new_string(value));
                 }
@@ -883,7 +1331,11 @@ impl Workspace {
             Act::OpenSearch => self.open_search(window, cx),
             Act::OpenNotifications => {
                 self.unread = false;
-                self.modal = if matches!(self.modal, Some(Modal::Notifications)) { None } else { Some(Modal::Notifications) };
+                self.modal = if matches!(self.modal, Some(Modal::Notifications)) {
+                    None
+                } else {
+                    Some(Modal::Notifications)
+                };
             }
             Act::ToggleExplorer => self.show_explorer = !self.show_explorer,
             Act::ToggleResults => self.show_results = !self.show_results,
@@ -932,6 +1384,62 @@ impl Workspace {
                 self.notes.clear();
                 self.unread = false;
             }
+            Act::ToggleActive(id) => {
+                let active = self
+                    .source(id)
+                    .is_some_and(|s| matches!(s.load, Load::Ready | Load::Loading));
+                if active {
+                    self.disconnect(id, cx);
+                } else {
+                    self.connect(id, cx);
+                }
+            }
+            Act::RefreshSelected => match self.selected_source {
+                Some(id) => self.refresh_source(id, cx),
+                None => self.do_act(Act::RefreshAll, window, cx),
+            },
+            Act::OpenProperties => {
+                if let Some(id) = self.current_source() {
+                    self.open_ds_form(Some(id), window, cx);
+                }
+            }
+            Act::ExpandAll => {
+                self.show_explorer = true;
+                let keys = self.all_tree_keys();
+                self.expanded.extend(keys);
+            }
+            Act::CollapseAll => self.expanded.clear(),
+            Act::LocateActive => self.locate_active(),
+            Act::CopyDdl(source, name) => {
+                let ddl = self
+                    .source(source)
+                    .and_then(|s| s.schema.iter().find(|t| t.name == name))
+                    .map(|t| t.ddl.clone());
+                if let Some(ddl) = ddl {
+                    cx.write_to_clipboard(ClipboardItem::new_string(ddl));
+                }
+            }
+            Act::RenameObject(source, name) => self.open_rename(source, name, window, cx),
+            Act::DropObject(source, name) => {
+                let kind = self.object_kind_word(source, &name);
+                self.modal = Some(Modal::Confirm {
+                    message: format!(
+                        "Drop {kind} \"{name}\"? This permanently deletes it and its data from the database."
+                    ),
+                    confirm_label: "Drop",
+                    act: Act::ConfirmDrop(source, name),
+                });
+            }
+            Act::ConfirmDrop(source, name) => {
+                self.close_overlay(window, cx);
+                let kind = self.object_kind_word(source, &name).to_uppercase();
+                self.exec_on_source(
+                    source,
+                    format!("DROP {kind} {}", quote_ident(&name)),
+                    format!("Dropped \"{name}\""),
+                    cx,
+                );
+            }
             Act::Quit => cx.quit(),
         }
         cx.notify();
@@ -946,10 +1454,18 @@ impl Workspace {
 
     fn run_git(&mut self, init: bool, cx: &mut Context<Self>) {
         let dir = self.project.clone();
-        let _ = store::save_sources(&dir, &self.sources.iter().map(|s| s.cfg.clone()).collect::<Vec<_>>());
+        let _ = store::save_sources(
+            &dir,
+            &self
+                .sources
+                .iter()
+                .map(|s| s.cfg.clone())
+                .collect::<Vec<_>>(),
+        );
         let task = cx.background_executor().spawn(async move {
             let result = if init {
-                store::git::init(&dir).map(|_| "Git repository created in the project folder".to_owned())
+                store::git::init(&dir)
+                    .map(|_| "Git repository created in the project folder".to_owned())
             } else {
                 store::git::commit_all(&dir, "Update DBCraft project")
             };
@@ -969,13 +1485,17 @@ impl Workspace {
     }
 
     fn export_csv(&mut self, cx: &mut Context<Self>) {
-        let Some(tab) = self.tabs.get(self.active) else { return };
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
         let Some(csv) = csv_of(tab) else { return };
         let name = format!("{}.csv", tab.title);
         let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
         let receiver = cx.prompt_for_new_path(&home, Some(&name));
         cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(path))) = receiver.await else { return };
+            let Ok(Ok(Some(path))) = receiver.await else {
+                return;
+            };
             let written = std::fs::write(&path, csv);
             let _ = this.update(cx, |this, cx| match written {
                 Ok(()) => this.notify(format!("Exported to {}", path.display()), false, cx),
@@ -1016,7 +1536,11 @@ impl Workspace {
             .child(
                 chip("vcs")
                     .child(icon(IconName::GitBranch, 14., MUTED))
-                    .child(self.git_branch.clone().unwrap_or_else(|| "Version Control".into()))
+                    .child(
+                        self.git_branch
+                            .clone()
+                            .unwrap_or_else(|| "Version Control".into()),
+                    )
                     .child(icon(IconName::ChevronDown, 12., MUTED))
                     .on_click(Self::menu_on_click(cx, |this| this.vcs_menu())),
             );
@@ -1026,8 +1550,13 @@ impl Workspace {
             .items_center()
             .gap_1()
             .child(
-                tool_button("tb-explorer", IconName::Database, "Database Explorer  ⌘1", self.show_explorer)
-                    .on_click(Self::on_act(cx, Act::ToggleExplorer)),
+                tool_button(
+                    "tb-explorer",
+                    IconName::Database,
+                    "Database Explorer  ⌘1",
+                    self.show_explorer,
+                )
+                .on_click(Self::on_act(cx, Act::ToggleExplorer)),
             )
             .child(
                 tool_button("tb-results", IconName::Table2, "Results", self.show_results)
@@ -1038,8 +1567,13 @@ impl Workspace {
                     .on_click(Self::on_act(cx, Act::ToggleFiles)),
             )
             .child(
-                tool_button("tb-console", IconName::SquareTerminal, "New Query Console  ⌘T", false)
-                    .on_click(Self::on_act(cx, Act::NewConsole(None))),
+                tool_button(
+                    "tb-console",
+                    IconName::SquareTerminal,
+                    "New Query Console  ⌘T",
+                    false,
+                )
+                .on_click(Self::on_act(cx, Act::NewConsole(None))),
             )
             .child(
                 tool_button("tb-more", IconName::Ellipsis, "More", false)
@@ -1090,10 +1624,67 @@ impl Workspace {
 
     // ---- database explorer ----------------------------------------------------------
 
+    fn explorer_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .h(px(38.))
+            .flex_shrink_0()
+            .pl_3()
+            .pr_2()
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Database Explorer"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .child(
+                        tool_button(
+                            "ex-locate",
+                            IconName::Crosshair,
+                            "Select Opened Object",
+                            false,
+                        )
+                        .on_click(Self::on_act(cx, Act::LocateActive)),
+                    )
+                    .child(
+                        tool_button("ex-expand", IconName::ChevronsUpDown, "Expand All", false)
+                            .on_click(Self::on_act(cx, Act::ExpandAll)),
+                    )
+                    .child(
+                        tool_button(
+                            "ex-collapse",
+                            IconName::ChevronsDownUp,
+                            "Collapse All",
+                            false,
+                        )
+                        .on_click(Self::on_act(cx, Act::CollapseAll)),
+                    )
+                    .child(
+                        tool_button("ex-options", IconName::EllipsisVertical, "Options", false)
+                            .on_click(Self::menu_on_click(cx, |this| this.explorer_options_menu())),
+                    )
+                    .child(
+                        tool_button("ex-hide", IconName::Minus, "Hide", false)
+                            .on_click(Self::on_act(cx, Act::ToggleExplorer)),
+                    ),
+            )
+    }
+
     fn explorer(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let selected_table = self.selected_table.clone();
         let selected_source = self.selected_source;
         let has_table = selected_table.is_some();
+        let source_state = selected_source
+            .and_then(|id| self.source(id))
+            .map(|s| matches!(s.load, Load::Ready | Load::Loading));
+        let disabled = |button: Stateful<Div>, enabled: bool| {
+            if enabled { button } else { button.opacity(0.4) }
+        };
         let toolbar = div()
             .h(px(34.))
             .px_2()
@@ -1105,27 +1696,79 @@ impl Workspace {
                     .on_click(Self::menu_on_click(cx, |this| this.add_menu())),
             )
             .child(
-                tool_button("ex-refresh", IconName::RefreshCw, "Refresh", false).on_click(Self::on_act(
-                    cx,
-                    selected_source.map(Act::RefreshSource).unwrap_or(Act::RefreshAll),
-                )),
+                disabled(
+                    tool_button(
+                        "ex-props",
+                        IconName::Settings2,
+                        "Data Source Properties  ⌘;",
+                        false,
+                    ),
+                    selected_source.is_some(),
+                )
+                .when_some(selected_source, |b, id| {
+                    b.on_click(Self::on_act(cx, Act::EditDataSource(id)))
+                }),
             )
             .child(separator())
             .child(
-                tool_button("ex-console", IconName::SquareTerminal, "Jump to Query Console", false)
-                    .on_click(Self::on_act(cx, Act::NewConsole(selected_source))),
+                tool_button("ex-refresh", IconName::RefreshCw, "Refresh  ⌘R", false).on_click(
+                    Self::on_act(
+                        cx,
+                        selected_source
+                            .map(Act::RefreshSource)
+                            .unwrap_or(Act::RefreshAll),
+                    ),
+                ),
+            )
+            .child({
+                let active = source_state.unwrap_or(true);
+                let button = if active {
+                    tool_button(
+                        "ex-deactivate",
+                        IconName::Unplug,
+                        "Deactivate Data Source",
+                        false,
+                    )
+                } else {
+                    tool_button(
+                        "ex-deactivate",
+                        IconName::Plug,
+                        "Activate Data Source",
+                        false,
+                    )
+                };
+                disabled(button, selected_source.is_some()).when_some(selected_source, |b, id| {
+                    b.on_click(Self::on_act(cx, Act::ToggleActive(id)))
+                })
+            })
+            .child(separator())
+            .child(
+                disabled(
+                    tool_button(
+                        "ex-console",
+                        IconName::SquareTerminal,
+                        "Jump to Query Console  ⇧⌘L",
+                        false,
+                    ),
+                    true,
+                )
+                .on_click(Self::on_act(cx, Act::NewConsole(selected_source))),
             )
             .child({
                 let (source, table) = selected_table.clone().unwrap_or_default();
-                tool_button("ex-data", IconName::Table2, "Open Table Data", false)
-                    .when(!has_table, |b| b.opacity(0.4))
-                    .when(has_table, |b| b.on_click(Self::on_act(cx, Act::OpenTable(source, table))))
+                disabled(
+                    tool_button("ex-data", IconName::Table2, "Open Table Data", false),
+                    has_table,
+                )
+                .when(has_table, |b| {
+                    b.on_click(Self::on_act(cx, Act::OpenTable(source, table)))
+                })
             })
             .child({
                 let (source, table) = selected_table.clone().unwrap_or_default();
-                text_button("ex-ddl", "DDL", "Open DDL")
-                    .when(!has_table, |b| b.opacity(0.4))
-                    .when(has_table, |b| b.on_click(Self::on_act(cx, Act::OpenDdl(source, table))))
+                disabled(text_button("ex-ddl", "DDL", "Open DDL"), has_table).when(has_table, |b| {
+                    b.on_click(Self::on_act(cx, Act::OpenDdl(source, table)))
+                })
             })
             .child(separator())
             .child(
@@ -1133,7 +1776,14 @@ impl Workspace {
                     .on_click(Self::menu_on_click(cx, |this| this.view_menu())),
             );
 
-        let mut tree = div().id("db-tree").flex_1().min_h_0().overflow_y_scroll().py_1().flex().flex_col();
+        let mut tree = div()
+            .id("db-tree")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .py_1()
+            .flex()
+            .flex_col();
         if self.sources.is_empty() {
             tree = tree.child(
                 div()
@@ -1156,16 +1806,68 @@ impl Workspace {
         for source in &self.sources {
             tree = self.source_rows(source, tree, cx);
         }
-        island().w(px(300.)).flex_shrink_0().child(island_header("Database Explorer")).child(toolbar).child(tree)
+        island()
+            .w(px(300.))
+            .flex_shrink_0()
+            .child(self.explorer_header(cx))
+            .child(toolbar)
+            .child(tree)
     }
 
-    fn source_rows(&self, source: &Source, mut tree: Stateful<Div>, cx: &mut Context<Self>) -> Stateful<Div> {
+    /// A folder row (schema, tables, columns, keys…). Clicking toggles it and keeps `table` selected.
+    #[allow(clippy::too_many_arguments)]
+    fn folder_row(
+        &self,
+        tree: Stateful<Div>,
+        key: String,
+        depth: usize,
+        label: &'static str,
+        count: Option<usize>,
+        (glyph, color): (IconName, u32),
+        (source, table): (u64, Option<String>),
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let mut row = tree_row(
+            SharedString::from(key.clone()),
+            depth,
+            Some(self.expanded.contains(&key)),
+            icon(glyph, 14., color),
+            label,
+            self.selected_node.as_deref() == Some(key.as_str()),
+        );
+        if let Some(count) = count {
+            row = row.child(hint(count.to_string()));
+        }
+        let menu_key = key.clone();
+        tree.child(
+            row.on_click(cx.listener(move |this, _, _, cx| {
+                this.select(key.clone(), source, table.clone());
+                this.toggle(&key);
+                cx.notify();
+            }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    this.selected_node = Some(menu_key.clone());
+                    this.selected_source = Some(source);
+                    let items = this.schema_menu(source);
+                    this.open_menu(event.position, items, cx);
+                }),
+            ),
+        )
+    }
+
+    fn source_rows(
+        &self,
+        source: &Source,
+        mut tree: Stateful<Div>,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         let id = source.cfg.id;
         let open = |key: &str| self.expanded.contains(key);
-        let selected = |key: &str| self.selected_node.as_deref() == Some(key);
         let key = format!("ds:{id}");
         let color = match source.load {
-            Load::Loading => FAINT,
+            Load::Loading | Load::Inactive => FAINT,
             Load::Ready => DB_ICON,
             Load::Failed(_) => ERROR,
         };
@@ -1175,16 +1877,20 @@ impl Workspace {
             Some(open(&key)),
             icon(IconName::Database, 15., color),
             source.cfg.name.clone(),
-            selected(&key),
+            self.selected_node.as_deref() == Some(key.as_str()),
         );
         row = match &source.load {
             Load::Loading => row.child(hint("connecting…")),
+            Load::Inactive => row.child(hint("inactive")),
             Load::Failed(_) => row.child(div().text_color(rgb(ERROR)).child("failed")),
-            Load::Ready => row.child(badge(match &source.cfg.path {
-                None => "demo".to_owned(),
-                Some(path) if path == db::MEMORY => "memory".to_owned(),
-                Some(path) => db::file_name(path),
-            })),
+            Load::Ready => row.child(badge(
+                source
+                    .schema
+                    .iter()
+                    .filter(|t| !t.system)
+                    .count()
+                    .to_string(),
+            )),
         };
         let click_key = key.clone();
         tree = tree.child(
@@ -1206,43 +1912,62 @@ impl Workspace {
             return tree;
         }
         if let Load::Failed(error) = &source.load {
-            return tree.child(div().pl(px(40.)).pr_2().py_1().text_xs().text_color(rgb(ERROR)).child(error.clone()));
-        }
-
-        let folder = |tree: Stateful<Div>, key: String, depth: usize, label: &'static str, count: Option<usize>, cx: &mut Context<Self>| {
-            let mut row = tree_row(
-                SharedString::from(key.clone()),
-                depth,
-                Some(self.expanded.contains(&key)),
-                icon(if depth == 1 { IconName::Layers } else { IconName::Folder }, 14., MUTED),
-                label,
-                self.selected_node.as_deref() == Some(key.as_str()),
+            return tree.child(
+                div()
+                    .pl(px(40.))
+                    .pr_2()
+                    .py_1()
+                    .text_xs()
+                    .text_color(rgb(ERROR))
+                    .child(error.clone()),
             );
-            if let Some(count) = count {
-                row = row.child(hint(count.to_string()));
-            }
-            tree.child(row.on_click(cx.listener(move |this, _, _, cx| {
-                this.select(key.clone(), id, None);
-                this.toggle(&key);
-                cx.notify();
-            })))
-        };
+        }
 
         let show = |t: &&TableInfo| self.settings.show_system_tables || !t.system;
-        let tables: Vec<&TableInfo> = source.schema.iter().filter(|t| t.kind == ObjectKind::Table).filter(show).collect();
-        let views: Vec<&TableInfo> = source.schema.iter().filter(|t| t.kind == ObjectKind::View).filter(show).collect();
+        let tables: Vec<&TableInfo> = source
+            .schema
+            .iter()
+            .filter(|t| t.kind == ObjectKind::Table)
+            .filter(show)
+            .collect();
+        let views: Vec<&TableInfo> = source
+            .schema
+            .iter()
+            .filter(|t| t.kind == ObjectKind::View)
+            .filter(show)
+            .collect();
 
-        tree = folder(tree, format!("ds:{id}/main"), 1, "main", None, cx);
-        if !open(&format!("ds:{id}/main")) {
+        let main = format!("ds:{id}/main");
+        tree = self.folder_row(
+            tree,
+            main.clone(),
+            1,
+            "main",
+            None,
+            (IconName::Layers, MUTED),
+            (id, None),
+            cx,
+        );
+        if !open(&main) {
             return tree;
         }
-        for (folder_key, label, items) in
-            [(format!("ds:{id}/tables"), "tables", tables), (format!("ds:{id}/views"), "views", views)]
-        {
+        for (folder_key, label, items) in [
+            (format!("ds:{id}/tables"), "tables", tables),
+            (format!("ds:{id}/views"), "views", views),
+        ] {
             if label == "views" && items.is_empty() {
                 continue;
             }
-            tree = folder(tree, folder_key.clone(), 2, label, Some(items.len()), cx);
+            tree = self.folder_row(
+                tree,
+                folder_key.clone(),
+                2,
+                label,
+                Some(items.len()),
+                (IconName::Folder, DB_ICON),
+                (id, None),
+                cx,
+            );
             if !open(&folder_key) {
                 continue;
             }
@@ -1253,10 +1978,20 @@ impl Workspace {
         tree
     }
 
-    fn table_rows(&self, id: u64, table: &TableInfo, mut tree: Stateful<Div>, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn table_rows(
+        &self,
+        id: u64,
+        table: &TableInfo,
+        mut tree: Stateful<Div>,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         let key = format!("t:{id}:{}", table.name);
         let name = table.name.clone();
-        let glyph = if table.kind == ObjectKind::View { IconName::Eye } else { IconName::Table2 };
+        let glyph = if table.kind == ObjectKind::View {
+            IconName::Eye
+        } else {
+            IconName::Table2
+        };
         let (click_name, menu_name) = (name.clone(), name.clone());
         tree = tree.child(
             tree_row(
@@ -1274,6 +2009,12 @@ impl Workspace {
                     this.open_table(id, &click_name, window, cx);
                 } else {
                     this.toggle(&key);
+                    if this.expanded.contains(&key) {
+                        // Like DataGrip: expanding a table also opens its sub-folders.
+                        for folder in ["columns", "keys", "indexes", "fks"] {
+                            this.expanded.insert(format!("{key}/{folder}"));
+                        }
+                    }
                 }
                 cx.notify();
             }))
@@ -1289,27 +2030,162 @@ impl Workspace {
         if !self.expanded.contains(&key) {
             return tree;
         }
-        for column in &table.columns {
-            let column_key = format!("{key}/{}", column.name);
-            let (glyph, color) =
-                if column.primary_key { (IconName::KeyRound, KEY_ICON) } else { (IconName::Columns3, MUTED) };
-            let ty = if column.not_null && !column.primary_key { format!("{} not null", column.ty) } else { column.ty.clone() };
-            let table_name = table.name.clone();
+        let open = |folder: &str| self.expanded.contains(&format!("{key}/{folder}"));
+        let target = |t: &TableInfo| (id, Some(t.name.clone()));
+        let leaf = |tree: Stateful<Div>,
+                    leaf_key: String,
+                    glyph: Icon,
+                    label: String,
+                    detail: Option<String>,
+                    cx: &mut Context<Self>| {
             let mut row = tree_row(
-                SharedString::from(column_key.clone()),
-                4,
+                SharedString::from(leaf_key.clone()),
+                5,
                 None,
-                icon(glyph, 13., color),
-                column.name.clone(),
-                self.selected_node.as_deref() == Some(column_key.as_str()),
+                glyph,
+                label,
+                self.selected_node.as_deref() == Some(leaf_key.as_str()),
             );
-            if self.settings.show_column_types {
-                row = row.child(hint(ty));
+            if let Some(detail) = detail {
+                row = row.child(hint(detail));
             }
-            tree = tree.child(row.on_click(cx.listener(move |this, _, _, cx| {
-                this.select(column_key.clone(), id, Some(table_name.clone()));
+            let table_name = table.name.clone();
+            tree.child(row.on_click(cx.listener(move |this, _, _, cx| {
+                this.select(leaf_key.clone(), id, Some(table_name.clone()));
                 cx.notify();
-            })));
+            })))
+        };
+
+        // columns
+        tree = self.folder_row(
+            tree,
+            format!("{key}/columns"),
+            4,
+            "columns",
+            Some(table.columns.len()),
+            (IconName::Folder, DB_ICON),
+            target(table),
+            cx,
+        );
+        if open("columns") {
+            for column in &table.columns {
+                let (glyph, color) = if column.primary_key {
+                    (IconName::KeyRound, KEY_ICON)
+                } else if column.not_null {
+                    (IconName::Columns3, DB_ICON)
+                } else {
+                    (IconName::Columns3, MUTED)
+                };
+                let detail = self.settings.show_column_types.then(|| {
+                    let mut text = column.ty.clone();
+                    if column.auto_increment {
+                        text.push_str(" (auto increment)");
+                    }
+                    if let Some(default) = &column.default {
+                        text.push_str(&format!(" = {default}"));
+                    }
+                    text
+                });
+                tree = leaf(
+                    tree,
+                    format!("{key}/columns/{}", column.name),
+                    icon(glyph, 13., color),
+                    column.name.clone(),
+                    detail,
+                    cx,
+                );
+            }
+        }
+
+        // keys
+        if !table.keys.is_empty() {
+            tree = self.folder_row(
+                tree,
+                format!("{key}/keys"),
+                4,
+                "keys",
+                Some(table.keys.len()),
+                (IconName::Folder, DB_ICON),
+                target(table),
+                cx,
+            );
+            if open("keys") {
+                for index in &table.keys {
+                    let color = if index.name == "PRIMARY" {
+                        KEY_ICON
+                    } else {
+                        MUTED
+                    };
+                    tree = leaf(
+                        tree,
+                        format!("{key}/keys/{}", index.name),
+                        icon(IconName::KeyRound, 13., color),
+                        index.name.clone(),
+                        Some(format!("({})", index.columns.join(", "))),
+                        cx,
+                    );
+                }
+            }
+        }
+
+        // indexes
+        if !table.indexes.is_empty() {
+            tree = self.folder_row(
+                tree,
+                format!("{key}/indexes"),
+                4,
+                "indexes",
+                Some(table.indexes.len()),
+                (IconName::Folder, DB_ICON),
+                target(table),
+                cx,
+            );
+            if open("indexes") {
+                for index in &table.indexes {
+                    tree = leaf(
+                        tree,
+                        format!("{key}/indexes/{}", index.name),
+                        icon(IconName::Hash, 13., DB_ICON),
+                        index.name.clone(),
+                        Some(format!(
+                            "({}){}",
+                            index.columns.join(", "),
+                            if index.unique { " UNIQUE" } else { "" }
+                        )),
+                        cx,
+                    );
+                }
+            }
+        }
+
+        // foreign keys
+        if !table.foreign_keys.is_empty() {
+            tree = self.folder_row(
+                tree,
+                format!("{key}/fks"),
+                4,
+                "foreign keys",
+                Some(table.foreign_keys.len()),
+                (IconName::Folder, DB_ICON),
+                target(table),
+                cx,
+            );
+            if open("fks") {
+                for (index, fk) in table.foreign_keys.iter().enumerate() {
+                    tree = leaf(
+                        tree,
+                        format!("{key}/fks/{index}"),
+                        icon(IconName::Link, 13., MUTED),
+                        format!("({})", fk.columns.join(", ")),
+                        Some(format!(
+                            "→ {} ({})",
+                            fk.target,
+                            fk.target_columns.join(", ")
+                        )),
+                        cx,
+                    );
+                }
+            }
         }
         tree
     }
@@ -1317,21 +2193,35 @@ impl Workspace {
     // ---- files panel ------------------------------------------------------------------
 
     fn files(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut tree = div().id("files-tree").flex_1().min_h_0().overflow_y_scroll().py_1().flex().flex_col();
+        let mut tree = div()
+            .id("files-tree")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .py_1()
+            .flex()
+            .flex_col();
         tree = tree.child(
-            tree_row("f-root", 0, Some(self.project_open), icon(IconName::Folder, 14., FOLDER_ICON), "default", false)
-                .child(hint("~/DBCraftProjects/default"))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.project_open = !this.project_open;
-                    cx.notify();
-                }))
-                .on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(|this, event: &MouseDownEvent, _, cx| {
-                        let items = this.project_menu();
-                        this.open_menu(event.position, items, cx);
-                    }),
-                ),
+            tree_row(
+                "f-root",
+                0,
+                Some(self.project_open),
+                icon(IconName::Folder, 14., FOLDER_ICON),
+                "default",
+                false,
+            )
+            .child(hint("~/DBCraftProjects/default"))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.project_open = !this.project_open;
+                cx.notify();
+            }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                    let items = this.project_menu();
+                    this.open_menu(event.position, items, cx);
+                }),
+            ),
         );
         if self.project_open {
             tree = tree.child(
@@ -1406,29 +2296,46 @@ impl Workspace {
             .flex()
             .gap_3()
             .child(
-                welcome_button("w-console", IconName::SquareTerminal, "New Query Console", true)
-                    .on_click(Self::on_act(cx, Act::NewConsole(None))),
+                welcome_button(
+                    "w-console",
+                    IconName::SquareTerminal,
+                    "New Query Console",
+                    true,
+                )
+                .on_click(Self::on_act(cx, Act::NewConsole(None))),
             )
             .child(
                 welcome_button("w-source", IconName::Database, "New Data Source", false)
                     .on_click(Self::on_act(cx, Act::NewDataSource)),
             )
             .child(
-                welcome_button("w-help", IconName::BookOpen, "Online Help", false).on_click(Self::on_act(cx, Act::OpenHelp)),
+                welcome_button("w-help", IconName::BookOpen, "Online Help", false)
+                    .on_click(Self::on_act(cx, Act::OpenHelp)),
             );
         let shortcut = |label: &'static str, keys: &'static str| {
             div()
                 .flex()
                 .gap_3()
-                .child(div().w(px(160.)).flex().justify_end().text_color(rgb(MUTED)).child(label))
+                .child(
+                    div()
+                        .w(px(160.))
+                        .flex()
+                        .justify_end()
+                        .text_color(rgb(MUTED))
+                        .child(label),
+                )
                 .child(div().text_color(rgb(DB_ICON)).child(keys))
         };
         let footer = div()
             .flex()
             .gap_4()
-            .child(footer_item("f-settings", IconName::Settings, "Settings").on_click(Self::on_act(cx, Act::OpenSettings)))
             .child(
-                footer_item("f-keys", IconName::Keyboard, "Keyboard Shortcuts").on_click(Self::on_act(cx, Act::OpenKeymap)),
+                footer_item("f-settings", IconName::Settings, "Settings")
+                    .on_click(Self::on_act(cx, Act::OpenSettings)),
+            )
+            .child(
+                footer_item("f-keys", IconName::Keyboard, "Keyboard Shortcuts")
+                    .on_click(Self::on_act(cx, Act::OpenKeymap)),
             );
         div()
             .flex_1()
@@ -1514,7 +2421,10 @@ impl Workspace {
 
     fn editor_toolbar(&self, tab: &QueryTab, cx: &mut Context<Self>) -> impl IntoElement {
         let runnable = tab.kind != TabKind::Ddl;
-        let source_name = self.source(tab.source).map(|s| s.cfg.name.clone()).unwrap_or_else(|| "No data source".into());
+        let source_name = self
+            .source(tab.source)
+            .map(|s| s.cfg.name.clone())
+            .unwrap_or_else(|| "No data source".into());
         let run = div()
             .id("run")
             .h(px(26.))
@@ -1528,7 +2438,9 @@ impl Workspace {
             .tooltip(|window, cx| Tooltip::new("Execute  ⌘↵").build(window, cx))
             .on_click(cx.listener(|this, _, _, cx| this.run_active(cx)))
             .child(icon(IconName::Play, 15., RUN))
-            .when(tab.running, |d| d.child(div().text_xs().text_color(rgb(MUTED)).child("Running…")));
+            .when(tab.running, |d| {
+                d.child(div().text_xs().text_color(rgb(MUTED)).child("Running…"))
+            });
         let tx_label = match (tab.manual_tx, tab.in_tx) {
             (false, _) => "Tx: Auto",
             (true, false) => "Tx: Manual",
@@ -1571,9 +2483,15 @@ impl Workspace {
                 chip("source-picker")
                     .text_xs()
                     .child(icon(IconName::Database, 13., DB_ICON))
-                    .child(if runnable { format!("{source_name}.main") } else { format!("{source_name} (DDL, read-only)") })
+                    .child(if runnable {
+                        format!("{source_name}.main")
+                    } else {
+                        format!("{source_name} (DDL, read-only)")
+                    })
                     .child(icon(IconName::ChevronDown, 11., MUTED))
-                    .when(runnable, |c| c.on_click(Self::menu_on_click(cx, |this| this.source_picker_menu()))),
+                    .when(runnable, |c| {
+                        c.on_click(Self::menu_on_click(cx, |this| this.source_picker_menu()))
+                    }),
             )
     }
 
@@ -1608,11 +2526,29 @@ impl Workspace {
             .items_center()
             .border_b_1()
             .border_color(rgb(GRID_LINE))
-            .child(div().px_2().font_weight(FontWeight::SEMIBOLD).child("Services"))
-            .child(view_tab("rv-output", "Output".into(), IconName::ListTree, ResultView::Output))
-            .child(view_tab("rv-grid", format!("{} [Result]", tab.title), IconName::Table2, ResultView::Grid))
+            .child(
+                div()
+                    .px_2()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Services"),
+            )
+            .child(view_tab(
+                "rv-output",
+                "Output".into(),
+                IconName::ListTree,
+                ResultView::Output,
+            ))
+            .child(view_tab(
+                "rv-grid",
+                format!("{} [Result]", tab.title),
+                IconName::Table2,
+                ResultView::Grid,
+            ))
             .child(div().flex_1())
-            .child(tool_button("hide-results", IconName::Minus, "Hide", false).on_click(Self::on_act(cx, Act::ToggleResults)));
+            .child(
+                tool_button("hide-results", IconName::Minus, "Hide", false)
+                    .on_click(Self::on_act(cx, Act::ToggleResults)),
+            );
         let body = match tab.view {
             ResultView::Output => self.output_log(tab).into_any_element(),
             ResultView::Grid => self.grid(tab, cx).into_any_element(),
@@ -1641,16 +2577,28 @@ impl Workspace {
             .font_family(MONO_FONT)
             .text_xs();
         if tab.log.is_empty() {
-            log = log.child(div().text_color(rgb(FAINT)).child("No statements executed yet."));
+            log = log.child(
+                div()
+                    .text_color(rgb(FAINT))
+                    .child("No statements executed yet."),
+            );
         }
         for line in &tab.log {
             log = log
-                .child(div().text_color(rgb(MUTED)).child(format!("{}> {}", tab.title, line.sql)))
+                .child(
+                    div()
+                        .text_color(rgb(MUTED))
+                        .child(format!("{}> {}", tab.title, line.sql)),
+                )
                 .child(
                     div()
                         .pb_2()
                         .text_color(rgb(if line.ok { TEXT } else { ERROR }))
-                        .child(if line.ok { line.message.clone() } else { format!("[SQLITE_ERROR] {}", line.message) }),
+                        .child(if line.ok {
+                            line.message.clone()
+                        } else {
+                            format!("[SQLITE_ERROR] {}", line.message)
+                        }),
                 );
         }
         log
@@ -1678,8 +2626,13 @@ impl Workspace {
             .child(div().px_2().text_xs().text_color(rgb(MUTED)).child(summary))
             .child(separator())
             .child(
-                tool_button("grid-reload", IconName::RefreshCw, "Reload (run again)", false)
-                    .on_click(cx.listener(|this, _, _, cx| this.run_active(cx))),
+                tool_button(
+                    "grid-reload",
+                    IconName::RefreshCw,
+                    "Reload (run again)",
+                    false,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.run_active(cx))),
             )
             .child(div().flex_1())
             .child(
@@ -1701,13 +2654,17 @@ impl Workspace {
 
         let area = div().id("grid").flex_1().min_h_0().overflow_scroll();
         let Some(result) = &tab.result else {
-            return div().flex_1().min_h_0().flex().flex_col().child(toolbar).child(
-                area.p_4().text_color(rgb(FAINT)).child(if tab.running {
+            return div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .child(toolbar)
+                .child(area.p_4().text_color(rgb(FAINT)).child(if tab.running {
                     "Running query…"
                 } else {
                     "Run a statement to see its result  ⌘↵"
-                }),
-            );
+                }));
         };
 
         let widths: Vec<f32> = result
@@ -1715,7 +2672,12 @@ impl Workspace {
             .iter()
             .enumerate()
             .map(|(i, name)| {
-                let longest = result.rows.iter().map(|r| r[i].chars().count()).max().unwrap_or(0);
+                let longest = result
+                    .rows
+                    .iter()
+                    .map(|r| r[i].chars().count())
+                    .max()
+                    .unwrap_or(0);
                 (longest.max(name.chars().count() + 4) as f32 * 7.8 + 28.).clamp(72., 360.)
             })
             .collect();
@@ -1740,7 +2702,17 @@ impl Workspace {
                     .child(icon(IconName::Columns3, 11., FAINT))
                     .child(name.clone())
                     .child(div().flex_1())
-                    .children(sorted.map(|asc| icon(if asc { IconName::ArrowUp } else { IconName::ArrowDown }, 12., ACCENT)))
+                    .children(sorted.map(|asc| {
+                        icon(
+                            if asc {
+                                IconName::ArrowUp
+                            } else {
+                                IconName::ArrowDown
+                            },
+                            12.,
+                            ACCENT,
+                        )
+                    }))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(tab) = this.tabs.get_mut(this.active) {
                             tab.sort = match tab.sort {
@@ -1754,7 +2726,11 @@ impl Workspace {
             );
         }
 
-        let mut grid = div().w(px(total)).font_family(MONO_FONT).text_xs().child(header);
+        let mut grid = div()
+            .w(px(total))
+            .font_family(MONO_FONT)
+            .text_xs()
+            .child(header);
         for (position, row_index) in tab.order().into_iter().enumerate() {
             let row = &result.rows[row_index];
             let selected = tab.selected_row == Some(row_index);
@@ -1791,7 +2767,8 @@ impl Workspace {
                                 tab.selected_row = Some(row_index);
                             }
                             let items = vec![
-                                MenuItem::new("Copy Value", Act::CopyCell(row_index, column)).icon(IconName::Copy),
+                                MenuItem::new("Copy Value", Act::CopyCell(row_index, column))
+                                    .icon(IconName::Copy),
                                 MenuItem::new("Copy Row", Act::CopyRow(row_index, false)),
                                 MenuItem::new("Copy Row as CSV", Act::CopyRow(row_index, true)),
                             ];
@@ -1801,7 +2778,9 @@ impl Workspace {
                 line = line.child(if value == "NULL" {
                     cell.italic().text_color(rgb(FAINT)).child("<null>")
                 } else if value.parse::<f64>().is_ok() {
-                    cell.justify_end().text_color(rgb(0x2aacb8)).child(value.clone())
+                    cell.justify_end()
+                        .text_color(rgb(0x2aacb8))
+                        .child(value.clone())
                 } else {
                     cell.text_color(rgb(TEXT)).child(value.clone())
                 });
@@ -1809,17 +2788,35 @@ impl Workspace {
             grid = grid.child(line);
         }
         if result.rows.is_empty() {
-            grid = grid.child(div().p_4().text_color(rgb(FAINT)).child("Query completed. No rows matched."));
+            grid = grid.child(
+                div()
+                    .p_4()
+                    .text_color(rgb(FAINT))
+                    .child("Query completed. No rows matched."),
+            );
         }
-        div().flex_1().min_h_0().flex().flex_col().child(toolbar).child(area.child(grid))
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(toolbar)
+            .child(area.child(grid))
     }
 
     fn status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut crumbs =
-            div().flex().items_center().gap_1().child(icon(IconName::Folder, 12., MUTED)).child("default");
+        let mut crumbs = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(icon(IconName::Folder, 12., MUTED))
+            .child("default");
         let tab = self.tabs.get(self.active);
         if let Some(tab) = tab {
-            let source = self.source(tab.source).map(|s| s.cfg.name.clone()).unwrap_or_default();
+            let source = self
+                .source(tab.source)
+                .map(|s| s.cfg.name.clone())
+                .unwrap_or_default();
             crumbs = crumbs
                 .child(icon(IconName::ChevronRight, 11., FAINT))
                 .child(source)
@@ -1830,7 +2827,13 @@ impl Workspace {
         }
         let detail = tab
             .and_then(|t| t.result.as_ref())
-            .map(|r| format!("{} rows · {:.1} ms", r.rows.len(), r.elapsed.as_secs_f64() * 1000.))
+            .map(|r| {
+                format!(
+                    "{} rows · {:.1} ms",
+                    r.rows.len(),
+                    r.elapsed.as_secs_f64() * 1000.
+                )
+            })
             .unwrap_or_default();
         div()
             .h(px(28.))
@@ -1863,9 +2866,21 @@ impl Workspace {
                             .hover(|s| s.bg(rgb(HOVER)))
                             .tooltip(|window, cx| Tooltip::new("Notifications").build(window, cx))
                             .on_click(Self::on_act(cx, Act::OpenNotifications))
-                            .child(icon(IconName::Bell, 13., if self.unread { TEXT } else { MUTED }))
+                            .child(icon(
+                                IconName::Bell,
+                                13.,
+                                if self.unread { TEXT } else { MUTED },
+                            ))
                             .when(self.unread, |d| {
-                                d.child(div().absolute().top(px(2.)).right(px(2.)).size(px(6.)).rounded_full().bg(rgb(ACCENT)))
+                                d.child(
+                                    div()
+                                        .absolute()
+                                        .top(px(2.))
+                                        .right(px(2.))
+                                        .size(px(6.))
+                                        .rounded_full()
+                                        .bg(rgb(ACCENT)),
+                                )
                             }),
                     ),
             )
@@ -1875,7 +2890,11 @@ impl Workspace {
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let center = match self.tabs.get(self.active) {
-            None => island().flex_1().min_w_0().child(self.welcome(cx)).into_any_element(),
+            None => island()
+                .flex_1()
+                .min_w_0()
+                .child(self.welcome(cx))
+                .into_any_element(),
             Some(tab) => island()
                 .flex_1()
                 .min_w_0()
@@ -1890,7 +2909,9 @@ impl Render for Workspace {
                             .aria_label("SQL editor"),
                     ),
                 )
-                .when(self.show_results && tab.kind != TabKind::Ddl, |d| d.child(self.results(tab, cx)))
+                .when(self.show_results && tab.kind != TabKind::Ddl, |d| {
+                    d.child(self.results(tab, cx))
+                })
                 .into_any_element(),
         };
         let overlay = if self.menu.is_some() || self.modal.is_some() || self.toast.is_some() {
@@ -1910,15 +2931,29 @@ impl Render for Workspace {
             .font_family(UI_FONT)
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &RunQuery, _, cx| this.run_active(cx)))
-            .on_action(cx.listener(|this, _: &NewConsole, window, cx| this.new_console(None, None, window, cx)))
+            .on_action(cx.listener(|this, _: &NewConsole, window, cx| {
+                this.new_console(None, None, window, cx)
+            }))
             .on_action(cx.listener(|this, _: &CloseTab, _, cx| {
                 if let Some(id) = this.tabs.get(this.active).map(|t| t.id) {
                     this.close_tab(id, cx);
                 }
             }))
-            .on_action(cx.listener(|this, _: &ToggleExplorer, window, cx| this.do_act(Act::ToggleExplorer, window, cx)))
-            .on_action(cx.listener(|this, _: &SearchEverywhere, window, cx| this.do_act(Act::OpenSearch, window, cx)))
-            .on_action(cx.listener(|this, _: &OpenSettings, window, cx| this.do_act(Act::OpenSettings, window, cx)))
+            .on_action(cx.listener(|this, _: &ToggleExplorer, window, cx| {
+                this.do_act(Act::ToggleExplorer, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &SearchEverywhere, window, cx| {
+                this.do_act(Act::OpenSearch, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
+                this.do_act(Act::OpenSettings, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &RefreshSelected, window, cx| {
+                this.do_act(Act::RefreshSelected, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &OpenProperties, window, cx| {
+                this.do_act(Act::OpenProperties, window, cx)
+            }))
             .on_action(cx.listener(|this, _: &Cancel, window, cx| {
                 if this.menu.is_some() || this.modal.is_some() {
                     this.close_overlay(window, cx);
@@ -1946,7 +2981,10 @@ impl Render for Workspace {
 fn csv_of(tab: &QueryTab) -> Option<String> {
     let result = tab.result.as_ref()?;
     let order = tab.order();
-    Some(db::rows_csv(&result.columns, order.into_iter().map(|i| &result.rows[i])))
+    Some(db::rows_csv(
+        &result.columns,
+        order.into_iter().map(|i| &result.rows[i]),
+    ))
 }
 
 fn tab_icon(kind: TabKind) -> IconName {
@@ -1963,4 +3001,8 @@ fn tab_icon_color(kind: TabKind) -> u32 {
         TabKind::Table => TABLE_ICON,
         TabKind::Ddl => 0xcf8e6d,
     }
+}
+
+pub fn quote_ident(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
 }

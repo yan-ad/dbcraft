@@ -13,11 +13,13 @@ pub fn icon(name: IconName, size: f32, color: u32) -> Icon {
 }
 
 pub fn island() -> Div {
-    div().h_full().flex().flex_col().bg(rgb(ISLAND)).rounded(px(10.)).overflow_hidden()
-}
-
-pub fn island_header(title: &'static str) -> impl IntoElement {
-    div().h(px(38.)).flex_shrink_0().px_3().flex().items_center().font_weight(FontWeight::SEMIBOLD).child(title)
+    div()
+        .h_full()
+        .flex()
+        .flex_col()
+        .bg(rgb(ISLAND))
+        .rounded(px(10.))
+        .overflow_hidden()
 }
 
 pub fn separator() -> impl IntoElement {
@@ -44,7 +46,12 @@ pub fn chip(id: impl Into<ElementId>) -> Stateful<Div> {
     )
 }
 
-pub fn tool_button(id: impl Into<ElementId>, glyph: IconName, tip: &'static str, active: bool) -> Stateful<Div> {
+pub fn tool_button(
+    id: impl Into<ElementId>,
+    glyph: IconName,
+    tip: &'static str,
+    active: bool,
+) -> Stateful<Div> {
     no_drag(
         div()
             .id(id)
@@ -61,7 +68,11 @@ pub fn tool_button(id: impl Into<ElementId>, glyph: IconName, tip: &'static str,
     )
 }
 
-pub fn text_button(id: impl Into<ElementId>, label: &'static str, tip: &'static str) -> Stateful<Div> {
+pub fn text_button(
+    id: impl Into<ElementId>,
+    label: &'static str,
+    tip: &'static str,
+) -> Stateful<Div> {
     no_drag(
         div()
             .id(id)
@@ -87,9 +98,22 @@ pub fn tree_row(
     label: impl Into<SharedString>,
     selected: bool,
 ) -> Stateful<Div> {
-    let chevron = div().w(px(14.)).flex_shrink_0().flex().justify_center().children(expanded.map(|open| {
-        icon(if open { IconName::ChevronDown } else { IconName::ChevronRight }, 12., MUTED)
-    }));
+    let chevron = div()
+        .w(px(14.))
+        .flex_shrink_0()
+        .flex()
+        .justify_center()
+        .children(expanded.map(|open| {
+            icon(
+                if open {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                },
+                12.,
+                MUTED,
+            )
+        }));
     div()
         .id(id)
         .h(px(26.))
@@ -110,7 +134,11 @@ pub fn tree_row(
 }
 
 pub fn hint(text: impl Into<SharedString>) -> impl IntoElement {
-    div().text_color(rgb(FAINT)).overflow_hidden().text_ellipsis().child(text.into())
+    div()
+        .text_color(rgb(FAINT))
+        .overflow_hidden()
+        .text_ellipsis()
+        .child(text.into())
 }
 
 pub fn badge(text: impl Into<SharedString>) -> impl IntoElement {
@@ -124,7 +152,12 @@ pub fn badge(text: impl Into<SharedString>) -> impl IntoElement {
         .child(text.into())
 }
 
-pub fn welcome_button(id: &'static str, glyph: IconName, label: &'static str, focused: bool) -> Stateful<Div> {
+pub fn welcome_button(
+    id: &'static str,
+    glyph: IconName,
+    label: &'static str,
+    focused: bool,
+) -> Stateful<Div> {
     div()
         .id(id)
         .h(px(44.))
@@ -157,7 +190,15 @@ pub fn footer_item(id: &'static str, glyph: IconName, label: &'static str) -> St
 }
 
 pub fn grid_cell(width: f32) -> Div {
-    div().w(px(width)).flex_shrink_0().h_full().px_2().flex().items_center().overflow_hidden().whitespace_nowrap()
+    div()
+        .w(px(width))
+        .flex_shrink_0()
+        .h_full()
+        .px_2()
+        .flex()
+        .items_center()
+        .overflow_hidden()
+        .whitespace_nowrap()
 }
 
 /// Dialog button: `primary` is the blue default action.
@@ -170,17 +211,33 @@ pub fn dialog_button(id: &'static str, label: &'static str, primary: bool) -> St
         .flex()
         .items_center()
         .justify_center()
-        .when(primary, |d| d.bg(rgb(ACCENT)).text_color(rgb(0xffffff)).hover(|s| s.bg(rgb(0x4a84f5))))
-        .when(!primary, |d| d.border_1().border_color(rgb(0x4e5157)).hover(|s| s.bg(rgb(HOVER))))
+        .when(primary, |d| {
+            d.bg(rgb(ACCENT))
+                .text_color(rgb(0xffffff))
+                .hover(|s| s.bg(rgb(0x4a84f5)))
+        })
+        .when(!primary, |d| {
+            d.border_1()
+                .border_color(rgb(0x4e5157))
+                .hover(|s| s.bg(rgb(HOVER)))
+        })
         .child(label)
 }
 
 pub fn field_label(text: &'static str) -> impl IntoElement {
-    div().w(px(72.)).flex_shrink_0().text_color(rgb(MUTED)).child(text)
+    div()
+        .w(px(72.))
+        .flex_shrink_0()
+        .text_color(rgb(MUTED))
+        .child(text)
 }
 
 /// A pill that is highlighted when selected, used for option groups in Settings.
-pub fn choice(id: impl Into<ElementId>, label: impl Into<SharedString>, selected: bool) -> Stateful<Div> {
+pub fn choice(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    selected: bool,
+) -> Stateful<Div> {
     div()
         .id(id)
         .h(px(26.))

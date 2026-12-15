@@ -10,7 +10,32 @@ use workspace::Workspace;
 // Icons beyond gpui-kit's default component bundle.
 gpui_kit::assets::icon_assets!(
     ExtraIcons,
-    [Database, Table2, Columns3, KeyRound, Layers, GitBranch, FileCode, Hash, X, ListTree, CodeXml, Plug, Keyboard, Minus, Moon, Globe, BookOpen, Download, Trash]
+    [
+        Database,
+        Table2,
+        Columns3,
+        KeyRound,
+        Layers,
+        GitBranch,
+        FileCode,
+        Hash,
+        X,
+        ListTree,
+        CodeXml,
+        Plug,
+        Keyboard,
+        Minus,
+        Moon,
+        Globe,
+        BookOpen,
+        Download,
+        Trash,
+        Crosshair,
+        ChevronsDownUp,
+        Unplug,
+        Plug,
+        Link
+    ]
 );
 
 struct AppAssets;
@@ -58,6 +83,9 @@ fn main() {
             KeyBinding::new(key!("q"), workspace::Quit, None),
             KeyBinding::new(key!("shift-a"), workspace::SearchEverywhere, None),
             KeyBinding::new(key!(","), workspace::OpenSettings, None),
+            KeyBinding::new(key!("r"), workspace::RefreshSelected, None),
+            KeyBinding::new(key!(";"), workspace::OpenProperties, None),
+            KeyBinding::new(key!("shift-l"), workspace::NewConsole, None),
             KeyBinding::new("escape", workspace::Cancel, None),
         ]);
         cx.on_action(|_: &workspace::Quit, cx| cx.quit());

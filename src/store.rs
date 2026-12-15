@@ -19,18 +19,29 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { row_limit: 500, timeout_secs: 10, font_size: 13., show_column_types: true, show_system_tables: false }
+        Self {
+            row_limit: 500,
+            timeout_secs: 10,
+            font_size: 13.,
+            show_column_types: true,
+            show_system_tables: false,
+        }
     }
 }
 
 impl Settings {
     pub fn limits(&self) -> Limits {
-        Limits { row_limit: self.row_limit, timeout_secs: self.timeout_secs }
+        Limits {
+            row_limit: self.row_limit,
+            timeout_secs: self.timeout_secs,
+        }
     }
 }
 
 pub fn project_dir() -> PathBuf {
-    PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join("DBCraftProjects").join("default")
+    PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
+        .join("DBCraftProjects")
+        .join("default")
 }
 
 pub fn load_sources(dir: &Path) -> Vec<DataSource> {
@@ -38,7 +49,11 @@ pub fn load_sources(dir: &Path) -> Vec<DataSource> {
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_default();
-    if sources.is_empty() { vec![DataSource::demo()] } else { sources }
+    if sources.is_empty() {
+        vec![DataSource::demo()]
+    } else {
+        sources
+    }
 }
 
 pub fn save_sources(dir: &Path, sources: &[DataSource]) -> Result<(), String> {
@@ -46,7 +61,10 @@ pub fn save_sources(dir: &Path, sources: &[DataSource]) -> Result<(), String> {
 }
 
 pub fn load_settings(dir: &Path) -> Settings {
-    fs::read_to_string(dir.join("settings.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+    fs::read_to_string(dir.join("settings.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
 }
 
 pub fn save_settings(dir: &Path, settings: &Settings) -> Result<(), String> {
@@ -63,13 +81,21 @@ pub mod git {
     use std::{path::Path, process::Command};
 
     fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
-        let output = Command::new("git").args(args).current_dir(dir).output().map_err(|e| format!("git: {e}"))?;
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .map_err(|e| format!("git: {e}"))?;
         let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).trim().to_owned();
         if output.status.success() {
             Ok(text(&output.stdout))
         } else {
             let err = text(&output.stderr);
-            Err(if err.is_empty() { text(&output.stdout) } else { err })
+            Err(if err.is_empty() {
+                text(&output.stdout)
+            } else {
+                err
+            })
         }
     }
 
@@ -81,7 +107,9 @@ pub mod git {
         if !is_repo(dir) {
             return None;
         }
-        git(dir, &["symbolic-ref", "--short", "HEAD"]).ok().filter(|b| !b.is_empty())
+        git(dir, &["symbolic-ref", "--short", "HEAD"])
+            .ok()
+            .filter(|b| !b.is_empty())
     }
 
     pub fn init(dir: &Path) -> Result<String, String> {
@@ -112,7 +140,12 @@ mod tests {
         assert_eq!(load_sources(&dir), vec![DataSource::demo()]);
         let list = vec![
             DataSource::demo(),
-            DataSource { id: 2, name: "App".into(), path: Some("~/app.db".into()), read_only: true },
+            DataSource {
+                id: 2,
+                name: "App".into(),
+                path: Some("~/app.db".into()),
+                read_only: true,
+            },
         ];
         save_sources(&dir, &list).unwrap();
         assert_eq!(load_sources(&dir), list);
