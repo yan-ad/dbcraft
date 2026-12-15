@@ -40,15 +40,20 @@ fn url_for(source: &DataSource) -> String {
     if !source.url.trim().is_empty() {
         return source.url.trim().to_owned();
     }
-    let scheme = if source.ssl == Ssl::Require {
+    let scheme = if !matches!(source.ssl, Ssl::Disable | Ssl::Prefer) {
         "rediss"
     } else {
         "redis"
     };
-    let auth = match (source.user.is_empty(), source.password.is_empty()) {
+    let (user, password) = if source.auth == Auth::None {
+        ("", "")
+    } else {
+        (source.user.as_str(), source.password.as_str())
+    };
+    let auth = match (user.is_empty(), password.is_empty()) {
         (true, true) => String::new(),
-        (true, false) => format!(":{}@", encode(&source.password)),
-        (false, _) => format!("{}:{}@", encode(&source.user), encode(&source.password)),
+        (true, false) => format!(":{}@", encode(password)),
+        (false, _) => format!("{}:{}@", encode(user), encode(password)),
     };
     let host = if source.host.is_empty() {
         "localhost"
@@ -58,7 +63,7 @@ fn url_for(source: &DataSource) -> String {
     let port = if source.port == 0 { 6379 } else { source.port };
     let db = source.database.trim().trim_start_matches("db");
     let db = if db.is_empty() { "0" } else { db };
-    let insecure = if source.ssl == Ssl::Require {
+    let insecure = if matches!(source.ssl, Ssl::Prefer | Ssl::Require) && scheme == "rediss" {
         "#insecure"
     } else {
         ""
@@ -68,10 +73,42 @@ fn url_for(source: &DataSource) -> String {
 
 pub fn connect(source: &DataSource) -> Result<Redis, String> {
     let url = url_for(source);
-    let client = redis::Client::open(url.as_str()).map_err(message)?;
+    let custom_tls = url.starts_with("rediss://")
+        && (!source.ca_file.trim().is_empty() || !source.client_cert.trim().is_empty());
+    let client = if custom_tls {
+        let root_cert = if source.ca_file.trim().is_empty() {
+            None
+        } else {
+            Some(
+                std::fs::read(crate::net::expand(&source.ca_file))
+                    .map_err(|e| format!("Cannot read the CA file: {e}"))?,
+            )
+        };
+        let client_tls =
+            crate::net::client_identity(source)?.map(|(cert, key)| redis::ClientTlsConfig {
+                client_cert: cert,
+                client_key: key,
+            });
+        redis::Client::build_with_tls(
+            url.as_str(),
+            redis::TlsCertificates {
+                client_tls,
+                root_cert,
+            },
+        )
+        .map_err(message)?
+    } else {
+        redis::Client::open(url.as_str()).map_err(message)?
+    };
     let mut conn = client
-        .get_connection_with_timeout(Duration::from_secs(10))
+        .get_connection_with_timeout(source.connect_timeout())
         .map_err(message)?;
+    if let Some(name) = source.prop("client_name") {
+        let _: Result<(), _> = redis::cmd("CLIENT")
+            .arg("SETNAME")
+            .arg(name)
+            .query(&mut conn);
+    }
     let _ = conn.set_read_timeout(Some(Duration::from_secs(15)));
     let _ = conn.set_write_timeout(Some(Duration::from_secs(15)));
     let info: String = redis::cmd("INFO")

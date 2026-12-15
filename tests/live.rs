@@ -398,3 +398,82 @@ fn mongo_versions() {
         run(&mut conn, "db.members.drop()").unwrap();
     }
 }
+
+/// TLS verification and the SSH tunnel; needs the TLS Postgres on 15500 and an sshd on 15022
+/// (see DBCRAFT_CERTS for the CA file). Skipped otherwise.
+#[test]
+fn transport_options() {
+    let (Some(dir), true, true) = (std::env::var_os("DBCRAFT_CERTS"), up(15500), up(15022)) else {
+        eprintln!("skipping transport_options");
+        return;
+    };
+    let ca = std::path::Path::new(&dir).join("ca.crt");
+    let mut tls = source(Kind::Postgres, 15500, "postgres", "test", "");
+    tls.host = "localhost".into();
+    tls.ssl = Ssl::Require;
+    assert!(db::test(&tls).is_ok(), "require without verification");
+    tls.ssl = Ssl::VerifyFull;
+    let untrusted = db::test(&tls).expect_err("self-signed must fail verification");
+    eprintln!("verify without CA: {untrusted}");
+    tls.ca_file = ca.to_string_lossy().into_owned();
+    let ok = db::test(&tls).unwrap_or_else(|e| panic!("verify full with CA: {e}"));
+    assert!(ok.version.contains("PostgreSQL"));
+    tls.host = "127.0.0.1".into();
+    assert!(
+        db::test(&tls).is_err(),
+        "full verification rejects a wrong host name"
+    );
+    tls.ssl = Ssl::VerifyCa;
+    assert!(db::test(&tls).is_ok(), "verify CA ignores the host name");
+
+    // The server only exists inside the docker network: reachable through the tunnel alone.
+    let mut tunneled = source(Kind::Postgres, 5432, "postgres", "test", "");
+    tunneled.host = "dbcraft-test-pgtls".into();
+    tunneled.ssh.enabled = true;
+    tunneled.ssh.host = "127.0.0.1".into();
+    tunneled.ssh.port = 15022;
+    tunneled.ssh.user = "tester".into();
+    tunneled.ssh.auth = db::SshAuth::Password;
+    tunneled.ssh.secret = "secret".into();
+    let report = db::test(&tunneled).unwrap_or_else(|e| panic!("through the tunnel: {e}"));
+    assert!(report.version.contains("PostgreSQL"));
+    tunneled.ssh.secret = "wrong".into();
+    let denied = db::test(&tunneled).expect_err("wrong ssh password");
+    assert!(denied.contains("SSH tunnel failed"), "{denied}");
+    // A live connection keeps its tunnel until closed.
+    tunneled.ssh.secret = "secret".into();
+    tunneled.id = 77;
+    let mut conn = db::open(&tunneled).expect("open");
+    assert_eq!(rows(&mut conn, "SELECT 1 + 1")[0][0], "2");
+    drop(conn);
+    dbcraft::net::close_tunnel(77);
+
+    // Startup script and read-only apply to every connection.
+    let mut ro = source(Kind::Postgres, 15500, "postgres", "test", "");
+    ro.read_only = true;
+    ro.time_zone = "Asia/Jakarta".into();
+    ro.startup_script = "SET application_name = 'from_startup'".into();
+    let mut conn = db::open(&ro).expect("open");
+    assert_eq!(rows(&mut conn, "SHOW TIME ZONE")[0][0], "Asia/Jakarta");
+    assert_eq!(
+        rows(&mut conn, "SHOW application_name")[0][0],
+        "from_startup"
+    );
+    assert!(
+        db::run(
+            &mut conn,
+            "CREATE TABLE nope(x int)",
+            Limits::default(),
+            false
+        )
+        .is_err(),
+        "read-only must reject writes"
+    );
+    // Object filter and "all schemas".
+    let mut all = source(Kind::Postgres, 15500, "postgres", "test", "");
+    all.all_schemas = true;
+    all.object_filter = "pg_*".into();
+    let mut conn = db::open(&all).expect("open");
+    let tables = db::schema(&mut conn, &all).expect("schema");
+    assert!(tables.iter().all(|t| t.label.starts_with("pg_")) || tables.is_empty());
+}

@@ -90,6 +90,8 @@ fn main() {
             KeyBinding::new("escape", workspace::Cancel, None),
         ]);
         cx.on_action(|_: &workspace::Quit, cx| cx.quit());
+        cx.on_app_quit(|_| async { dbcraft::net::close_all_tunnels() })
+            .detach();
         let base = TitleBar::window_options();
         open_window(
             WindowOptions {

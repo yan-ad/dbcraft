@@ -7,7 +7,7 @@
 use crate::db::*;
 use postgres::{Client, Config, NoTls, SimpleQueryMessage, config::SslMode, error::SqlState};
 use postgres_native_tls::MakeTlsConnector;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 pub struct Pg {
     client: Client,
@@ -54,42 +54,63 @@ fn message(error: postgres::Error) -> String {
 }
 
 pub fn connect(source: &DataSource) -> Result<Pg, String> {
-    let mut config = Config::new();
-    config
-        .host(if source.host.is_empty() {
-            "localhost"
+    let from_url = source.conn_type == ConnType::Url;
+    let socket = source.conn_type == ConnType::Socket && !source.socket.trim().is_empty();
+    let mut config: Config = if from_url {
+        source
+            .url
+            .trim()
+            .parse()
+            .map_err(|e: postgres::Error| format!("Invalid URL: {e}"))?
+    } else {
+        Config::new()
+    };
+    if !from_url {
+        if socket {
+            config.host_path(crate::net::expand(&source.socket));
         } else {
-            &source.host
-        })
-        .port(if source.port == 0 { 5432 } else { source.port })
-        .user(if source.user.is_empty() {
+            config.host(if source.host.is_empty() {
+                "localhost"
+            } else {
+                &source.host
+            });
+        }
+        config.port(if source.port == 0 { 5432 } else { source.port });
+    }
+    config.connect_timeout(source.connect_timeout());
+    config.application_name(source.prop("application_name").unwrap_or("dbcraft"));
+    if !source.user.is_empty() || !from_url {
+        config.user(if source.user.is_empty() {
             "postgres"
         } else {
             &source.user
-        })
-        .connect_timeout(Duration::from_secs(10))
-        .application_name("dbcraft");
-    if !source.password.is_empty() {
+        });
+    }
+    if let Some(options) = source.prop("options") {
+        config.options(options);
+    }
+    if source.auth == Auth::Password && !source.password.is_empty() {
         config.password(&source.password);
     }
     if !source.database.is_empty() {
         config.dbname(&source.database);
     }
+    let plain = source.ssl == Ssl::Disable
+        || socket
+        || config
+            .get_hosts()
+            .iter()
+            .all(|h| matches!(h, postgres::config::Host::Unix(_)));
     config.ssl_mode(match source.ssl {
+        _ if plain => SslMode::Disable,
         Ssl::Disable => SslMode::Disable,
         Ssl::Prefer => SslMode::Prefer,
-        Ssl::Require => SslMode::Require,
+        _ => SslMode::Require,
     });
-    let client = if source.ssl == Ssl::Disable {
+    let client = if plain {
         config.connect(NoTls)
     } else {
-        // Like DataGrip's default, the certificate is accepted without a trust-store check.
-        let connector = native_tls::TlsConnector::builder()
-            .danger_accept_invalid_certs(true)
-            .danger_accept_invalid_hostnames(true)
-            .build()
-            .map_err(|e| e.to_string())?;
-        config.connect(MakeTlsConnector::new(connector))
+        config.connect(MakeTlsConnector::new(crate::net::tls_connector(source)?))
     }
     .map_err(message)?;
 

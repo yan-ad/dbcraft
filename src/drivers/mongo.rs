@@ -40,7 +40,11 @@ fn encode(part: &str) -> String {
 }
 
 fn uri_for(source: &DataSource) -> String {
-    let params = "serverSelectionTimeoutMS=8000&connectTimeoutMS=8000&appName=dbcraft";
+    let timeout = source.connect_timeout().as_millis().max(8000);
+    let params = &format!(
+        "serverSelectionTimeoutMS={timeout}&connectTimeoutMS={timeout}&appName={}",
+        source.prop("appName").unwrap_or("dbcraft")
+    );
     if !source.url.trim().is_empty() {
         let url = source.url.trim();
         let glue = if url.contains('?') {
@@ -59,7 +63,8 @@ fn uri_for(source: &DataSource) -> String {
             format!("{url}{glue}{params}")
         };
     }
-    let auth = if source.user.is_empty() {
+    let no_auth = source.auth == Auth::None || source.user.is_empty();
+    let auth = if no_auth {
         String::new()
     } else {
         format!("{}:{}@", encode(&source.user), encode(&source.password))
@@ -70,18 +75,54 @@ fn uri_for(source: &DataSource) -> String {
         &source.host
     };
     let port = if source.port == 0 { 27017 } else { source.port };
-    let tls = if source.ssl == Ssl::Require {
-        "&tls=true&tlsAllowInvalidCertificates=true"
-    } else {
-        ""
+    let mut tls = match source.ssl {
+        Ssl::Disable | Ssl::Prefer => String::new(),
+        Ssl::Require => "&tls=true&tlsAllowInvalidCertificates=true".to_owned(),
+        Ssl::VerifyCa => "&tls=true&tlsAllowInvalidHostnames=true".to_owned(),
+        Ssl::VerifyFull => "&tls=true".to_owned(),
     };
-    let auth_source = if source.user.is_empty() {
+    if !tls.is_empty() {
+        if !source.ca_file.trim().is_empty() {
+            tls.push_str(&format!(
+                "&tlsCAFile={}",
+                encode(&crate::net::expand(&source.ca_file).to_string_lossy())
+            ));
+        }
+        if let Some(file) = client_pem(source) {
+            tls.push_str(&format!("&tlsCertificateKeyFile={}", encode(&file)));
+        }
+    }
+    let auth_source = if no_auth {
+        String::new()
+    } else {
+        format!(
+            "&authSource={}",
+            encode(source.prop("authSource").unwrap_or("admin"))
+        )
+    };
+    let mut extra = String::new();
+    for name in ["replicaSet", "readPreference"] {
+        if let Some(value) = source.prop(name) {
+            extra.push_str(&format!("&{name}={}", encode(value)));
+        }
+    }
+    let direct = if source.prop("replicaSet").is_some() {
         ""
     } else {
-        "&authSource=admin"
+        "directConnection=true&"
     };
-    // A direct connection avoids discovery of replica-set member names that are unreachable from here.
-    format!("mongodb://{auth}{host}:{port}/?directConnection=true&{params}{auth_source}{tls}")
+    format!("mongodb://{auth}{host}:{port}/?{direct}{params}{auth_source}{tls}{extra}")
+}
+
+/// MongoDB wants certificate and key in one PEM file; build it from the two fields.
+fn client_pem(source: &DataSource) -> Option<String> {
+    let (cert, key) = crate::net::client_identity(source).ok().flatten()?;
+    let path = std::env::temp_dir().join(format!("dbcraft-mongo-{}.pem", std::process::id()));
+    let mut pem = cert;
+    pem.push(b'\n');
+    pem.extend(key);
+    std::fs::write(&path, pem).ok()?;
+    Some(path.to_string_lossy().into_owned())
 }
 
 pub fn connect(source: &DataSource) -> Result<Mongo, String> {

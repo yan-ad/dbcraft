@@ -224,14 +224,6 @@ pub fn dialog_button(id: &'static str, label: &'static str, primary: bool) -> St
         .child(label)
 }
 
-pub fn field_label(text: &'static str) -> impl IntoElement {
-    div()
-        .w(px(72.))
-        .flex_shrink_0()
-        .text_color(rgb(MUTED))
-        .child(text)
-}
-
 /// A pill that is highlighted when selected, used for option groups in Settings.
 pub fn choice(
     id: impl Into<ElementId>,

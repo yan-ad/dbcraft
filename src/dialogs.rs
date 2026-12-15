@@ -3,7 +3,7 @@
 use crate::{
     theme::*,
     ui::*,
-    workspace::{Act, DsForm, Menu, MenuItem, Modal, SchemaPicker, SearchState, Workspace},
+    workspace::{Act, DsForm, DsTab, Menu, MenuItem, Modal, SchemaPicker, SearchState, Workspace},
 };
 use dbcraft::db::{self, DataSource, Kind, ObjectKind, Ssl};
 use gpui_kit::{
@@ -54,6 +54,7 @@ impl Workspace {
                     if let Some(Modal::DataSource(form)) = &mut this.modal {
                         form.test = None;
                     }
+                    cx.notify();
                 }
                 _ => {}
             },
@@ -93,39 +94,35 @@ impl Workspace {
         let builtin = existing
             .as_ref()
             .is_some_and(|c| c.kind == Kind::Sqlite && c.path.is_none());
+        let plain = |window: &mut Window, cx: &mut Context<Self>, hint: &str, value: &str| {
+            Self::text_input(window, cx, hint, value.to_owned(), false)
+        };
+        let port = if cfg.port == 0 {
+            String::new()
+        } else {
+            cfg.port.to_string()
+        };
+        let props = cfg
+            .kind
+            .properties()
+            .iter()
+            .map(|(name, hint, _)| {
+                let value = cfg.props.get(*name).map(String::as_str).unwrap_or("");
+                (*name, plain(window, cx, hint, value))
+            })
+            .collect();
         let form = DsForm {
             editing,
             kind: cfg.kind,
-            name: Self::text_input(window, cx, "Name", cfg.name.clone(), false),
-            host: Self::text_input(window, cx, "localhost", cfg.host.clone(), false),
-            port: Self::text_input(
-                window,
-                cx,
-                "Port",
-                if cfg.port == 0 {
-                    String::new()
-                } else {
-                    cfg.port.to_string()
-                },
-                false,
-            ),
-            user: Self::text_input(window, cx, "User", cfg.user.clone(), false),
+            tab: DsTab::General,
+            name: plain(window, cx, "Name", &cfg.name),
+            host: plain(window, cx, "localhost", &cfg.host),
+            port: plain(window, cx, "Port", &port),
+            user: plain(window, cx, "User", &cfg.user),
             password: Self::text_input(window, cx, "Password", cfg.password.clone(), true),
-            database: Self::text_input(
-                window,
-                cx,
-                cfg.kind.database_hint(),
-                cfg.database.clone(),
-                false,
-            ),
-            url: Self::text_input(
-                window,
-                cx,
-                "Optional, e.g. a full connection URL",
-                cfg.url.clone(),
-                false,
-            ),
-            path: Self::text_input(
+            database: plain(window, cx, cfg.kind.database_hint(), &cfg.database),
+            url: plain(window, cx, "e.g. a full connection URL", &cfg.url),
+            path: plain(
                 window,
                 cx,
                 if builtin {
@@ -133,70 +130,60 @@ impl Workspace {
                 } else {
                     "/path/to/database.db  (or :memory:)"
                 },
-                cfg.path.clone().unwrap_or_default(),
-                false,
+                cfg.path.as_deref().unwrap_or(""),
             ),
+            socket: plain(window, cx, "/var/run/mysqld/mysqld.sock", &cfg.socket),
+            ssh_host: plain(window, cx, "bastion.example.com", &cfg.ssh.host),
+            ssh_port: plain(window, cx, "22", &cfg.ssh.port.to_string()),
+            ssh_user: plain(window, cx, "SSH user", &cfg.ssh.user),
+            ssh_key: plain(window, cx, "~/.ssh/id_ed25519", &cfg.ssh.key_file),
+            ssh_secret: Self::text_input(window, cx, "", cfg.ssh.secret.clone(), true),
+            ca_file: plain(
+                window,
+                cx,
+                "PEM file; empty uses the system trust store",
+                &cfg.ca_file,
+            ),
+            client_cert: plain(window, cx, "PEM file", &cfg.client_cert),
+            client_key: plain(window, cx, "PEM file, unencrypted PKCS#8", &cfg.client_key),
+            time_zone: plain(
+                window,
+                cx,
+                "e.g. UTC or Asia/Jakarta; empty keeps the server's",
+                &cfg.time_zone,
+            ),
+            startup: plain(
+                window,
+                cx,
+                "Statements run after connecting, separated by ;",
+                &cfg.startup_script,
+            ),
+            object_filter: plain(
+                window,
+                cx,
+                "e.g. user*, order_*  (empty shows everything)",
+                &cfg.object_filter,
+            ),
+            schema_search: plain(window, cx, "Search", ""),
+            props,
+            conn_type: cfg.conn_type,
+            auth: cfg.auth,
+            save_password: cfg.save_password,
             ssl: cfg.ssl,
+            ssh_enabled: cfg.ssh.enabled,
+            ssh_auth: cfg.ssh.auth,
             read_only: cfg.read_only,
+            manual_tx: cfg.manual_tx,
+            all_schemas: cfg.all_schemas,
             schemas: cfg.schemas.clone(),
+            schema_list: None,
+            schema_error: None,
+            schema_loading: false,
             testing: false,
             test: None,
         };
         form.name.read(cx).focus_handle(cx).focus(window, cx);
         self.modal = Some(Modal::DataSource(form));
-        cx.notify();
-    }
-
-    /// Switches the engine of the form being edited, adopting that engine's defaults for
-    /// fields the user has not changed.
-    fn set_form_kind(&mut self, kind: Kind, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(Modal::DataSource(form)) = &mut self.modal else {
-            return;
-        };
-        if form.kind == kind || form.editing.is_some() {
-            return;
-        }
-        let old = form.kind;
-        let untouched = |input: &Entity<InputState>, cx: &App, default: String| {
-            let value = input.read(cx).value();
-            value.is_empty() || *value == default
-        };
-        if untouched(&form.port, cx, old.default_port().to_string()) {
-            let port = if kind.default_port() == 0 {
-                String::new()
-            } else {
-                kind.default_port().to_string()
-            };
-            form.port.update(cx, |i, cx| i.set_value(port, window, cx));
-        }
-        if untouched(&form.user, cx, old.default_user().to_owned()) {
-            form.user.update(cx, |i, cx| {
-                i.set_value(kind.default_user().to_owned(), window, cx)
-            });
-        }
-        if untouched(&form.host, cx, "localhost".into()) && kind.is_remote() {
-            form.host
-                .update(cx, |i, cx| i.set_value("localhost", window, cx));
-        }
-        let current = form.name.read(cx).value().to_string();
-        let generic = current.starts_with(old.label());
-        form.kind = kind;
-        form.test = None;
-        let taken = self
-            .sources
-            .iter()
-            .filter(|s| s.cfg.name.starts_with(kind.label()))
-            .count();
-        if generic {
-            let name = if taken == 0 {
-                kind.label().to_owned()
-            } else {
-                format!("{} {}", kind.label(), taken + 1)
-            };
-            if let Some(Modal::DataSource(form)) = &self.modal {
-                form.name.update(cx, |i, cx| i.set_value(name, window, cx));
-            }
-        }
         cx.notify();
     }
 
@@ -207,21 +194,48 @@ impl Workspace {
         };
         let value = |input: &Entity<InputState>| input.read(cx).value().trim().to_owned();
         let mut cfg = DataSource::blank(form.editing.unwrap_or(0), value(&form.name), form.kind);
+        cfg.read_only = form.read_only;
+        cfg.manual_tx = form.manual_tx;
+        cfg.startup_script = value(&form.startup);
         if form.kind == Kind::Sqlite {
             let path = value(&form.path);
             cfg.path = if path.is_empty() { None } else { Some(path) };
-        } else {
-            cfg.host = value(&form.host);
-            cfg.port = value(&form.port).parse().unwrap_or(0);
-            cfg.user = value(&form.user);
-            // Passwords keep their exact spacing.
-            cfg.password = form.password.read(cx).value().to_string();
-            cfg.database = value(&form.database);
-            cfg.url = value(&form.url);
-            cfg.ssl = form.ssl;
-            cfg.schemas = form.schemas.clone();
+            return Some(cfg);
         }
-        cfg.read_only = form.read_only;
+        cfg.host = value(&form.host);
+        cfg.port = value(&form.port).parse().unwrap_or(0);
+        cfg.user = value(&form.user);
+        // Passwords keep their exact spacing.
+        cfg.password = form.password.read(cx).value().to_string();
+        cfg.database = value(&form.database);
+        cfg.url = value(&form.url);
+        cfg.conn_type = form.conn_type;
+        cfg.socket = value(&form.socket);
+        cfg.auth = form.auth;
+        cfg.save_password = form.save_password;
+        cfg.ssl = form.ssl;
+        cfg.ca_file = value(&form.ca_file);
+        cfg.client_cert = value(&form.client_cert);
+        cfg.client_key = value(&form.client_key);
+        cfg.ssh = db::Ssh {
+            enabled: form.ssh_enabled,
+            host: value(&form.ssh_host),
+            port: value(&form.ssh_port).parse().unwrap_or(22),
+            user: value(&form.ssh_user),
+            auth: form.ssh_auth,
+            key_file: value(&form.ssh_key),
+            secret: form.ssh_secret.read(cx).value().to_string(),
+        };
+        cfg.time_zone = value(&form.time_zone);
+        cfg.object_filter = value(&form.object_filter);
+        cfg.all_schemas = form.all_schemas;
+        cfg.schemas = form.schemas.clone();
+        for (name, input) in &form.props {
+            let v = value(input);
+            if !v.is_empty() {
+                cfg.props.insert((*name).to_owned(), v);
+            }
+        }
         Some(cfg)
     }
 
@@ -236,22 +250,40 @@ impl Workspace {
             .editing
             .and_then(|id| self.source(id))
             .is_some_and(|s| s.cfg.kind == Kind::Sqlite && s.cfg.path.is_none());
-        match cfg.kind {
-            Kind::Sqlite if cfg.path.is_none() && !builtin => {
+        if cfg.kind == Kind::Sqlite {
+            return if cfg.path.is_none() && !builtin {
                 Err("Specify a file or :memory:.".into())
-            }
-            Kind::Sqlite => Ok(()),
-            _ => {
-                if cfg.url.is_empty() && cfg.host.is_empty() {
-                    return Err("Host is required.".into());
-                }
-                let port = form.port.read(cx).value().trim().to_owned();
-                if cfg.url.is_empty() && !port.is_empty() && port.parse::<u16>().is_err() {
-                    return Err("Port must be a number between 1 and 65535.".into());
-                }
+            } else {
                 Ok(())
+            };
+        }
+        match cfg.conn_type {
+            db::ConnType::Url if cfg.url.is_empty() => {
+                return Err("Enter a URL, or pick another connection type.".into());
+            }
+            db::ConnType::Socket if cfg.socket.is_empty() => {
+                return Err("Socket path is required.".into());
+            }
+            db::ConnType::Default if cfg.host.is_empty() => return Err("Host is required.".into()),
+            _ => {}
+        }
+        let port = form.port.read(cx).value().trim().to_owned();
+        if cfg.conn_type == db::ConnType::Default
+            && !port.is_empty()
+            && port.parse::<u16>().is_err()
+        {
+            return Err("Port must be a number between 1 and 65535.".into());
+        }
+        if cfg.ssh.enabled && cfg.ssh.host.is_empty() {
+            return Err("SSH tunnel: enter the SSH host (SSH/SSL tab).".into());
+        }
+        for (name, input) in &form.props {
+            let v = input.read(cx).value().trim().to_owned();
+            if *name == "connect_timeout" && !v.is_empty() && v.parse::<u64>().is_err() {
+                return Err("connect_timeout must be a number of seconds (Advanced tab).".into());
             }
         }
+        Ok(())
     }
 
     fn set_form_message(&mut self, result: Option<Result<String, String>>, testing: bool) {
@@ -356,12 +388,19 @@ impl Workspace {
         cx.notify();
     }
 
-    fn browse_path(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Lets the user pick a file into one of the dialog's path fields.
+    fn browse_into(
+        &mut self,
+        target: Entity<InputState>,
+        directory: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let receiver = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
+            files: !directory,
+            directories: directory,
             multiple: false,
-            prompt: Some("Select SQLite database".into()),
+            prompt: Some("Choose".into()),
         });
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(paths))) = receiver.await else {
@@ -371,17 +410,633 @@ impl Workspace {
                 return;
             };
             let _ = this.update_in(cx, |this, window, cx| {
-                let Some(Modal::DataSource(form)) = &this.modal else {
-                    return;
-                };
                 let value = path.to_string_lossy().into_owned();
-                form.path
-                    .update(cx, |input, cx| input.set_value(value, window, cx));
+                target.update(cx, |input, cx| input.set_value(value, window, cx));
                 this.set_form_message(None, false);
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    /// Fills the Schemas tab with what the server offers.
+    fn load_form_schemas(&mut self, cx: &mut Context<Self>) {
+        let Some(cfg) = self.form_config(cx) else {
+            return;
+        };
+        if let Err(error) = self.validate_config(&cfg, cx) {
+            if let Some(Modal::DataSource(form)) = &mut self.modal {
+                form.schema_error = Some(error);
+            }
+            cx.notify();
+            return;
+        }
+        if let Some(Modal::DataSource(form)) = &mut self.modal {
+            form.schema_loading = true;
+            form.schema_error = None;
+        }
+        cx.notify();
+        let task = cx
+            .background_executor()
+            .spawn(async move { db::list_for(&cfg) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(Modal::DataSource(form)) = &mut this.modal {
+                    form.schema_loading = false;
+                    match result {
+                        Ok(list) => form.schema_list = Some(list),
+                        Err(error) => form.schema_error = Some(error),
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn set_tab(&mut self, tab: DsTab, cx: &mut Context<Self>) {
+        let mut load = false;
+        if let Some(Modal::DataSource(form)) = &mut self.modal {
+            form.tab = tab;
+            load = tab == DsTab::Schemas
+                && form.schema_list.is_none()
+                && !form.schema_loading
+                && form.schema_error.is_none();
+        }
+        if load {
+            self.load_form_schemas(cx);
+        }
+        cx.notify();
+    }
+
+    /// A pill that edits the form: `set` runs on the form when clicked.
+    fn chip(
+        cx: &mut Context<Self>,
+        id: (&'static str, usize),
+        label: &'static str,
+        selected: bool,
+        set: impl Fn(&mut DsForm) + 'static,
+    ) -> Stateful<Div> {
+        choice(id, label, selected).on_click(cx.listener(move |this, _, _, cx| {
+            if let Some(Modal::DataSource(form)) = &mut this.modal {
+                set(form);
+                form.test = None;
+            }
+            cx.notify();
+        }))
+    }
+
+    fn check(
+        cx: &mut Context<Self>,
+        id: &'static str,
+        label: &'static str,
+        checked: bool,
+        set: impl Fn(&mut DsForm, bool) + 'static,
+    ) -> Checkbox {
+        Checkbox::new(id)
+            .label(label)
+            .checked(checked)
+            .on_click(cx.listener(move |this, on: &bool, _, cx| {
+                if let Some(Modal::DataSource(form)) = &mut this.modal {
+                    set(form, *on);
+                    form.test = None;
+                }
+                cx.notify();
+            }))
+    }
+
+    fn file_row(
+        &self,
+        cx: &mut Context<Self>,
+        id: &'static str,
+        label: &'static str,
+        input: &Entity<InputState>,
+    ) -> Div {
+        let target = input.clone();
+        lrow(
+            label,
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(div().flex_1().min_w_0().child(Input::new(input)))
+                .child(
+                    tool_button(id, IconName::FolderOpen, "Choose a file", false).on_click(
+                        cx.listener(move |this, _, window, cx| {
+                            this.browse_into(target.clone(), false, window, cx)
+                        }),
+                    ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn tab_general(&self, form: &DsForm, cx: &mut Context<Self>) -> Div {
+        use db::{Auth, ConnType, SavePassword};
+        let mut page = div().flex().flex_col().gap_3();
+        if form.kind == Kind::Sqlite {
+            let target = form.path.clone();
+            return page
+                .child(lrow(
+                    "File:",
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(div().flex_1().child(Input::new(&form.path)))
+                        .child(
+                            tool_button("ds-browse", IconName::FolderOpen, "Choose a database file", false)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.browse_into(target.clone(), false, window, cx)
+                                })),
+                        )
+                        .into_any_element(),
+                ))
+                .child(hint("Type a path, use ~/ for your home folder, or :memory: for a temporary database. A file that does not exist is created when you connect."));
+        }
+        page = page.child(lrow(
+            "Driver:",
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(icon(kind_icon(form.kind), 15., kind_color(form.kind)))
+                .child(format!("{} (native)", form.kind.label()))
+                .into_any_element(),
+        ));
+        page = page.child(hint(form.kind.driver_note()));
+        let socket_ok = matches!(form.kind, Kind::Postgres | Kind::MySql | Kind::MariaDb);
+        let mut types = div().flex().gap_1().child(Self::chip(
+            cx,
+            ("ds-ct", 0),
+            "default",
+            form.conn_type == ConnType::Default,
+            |f| f.conn_type = ConnType::Default,
+        ));
+        if socket_ok {
+            types = types.child(Self::chip(
+                cx,
+                ("ds-ct", 1),
+                "Unix Socket",
+                form.conn_type == ConnType::Socket,
+                |f| f.conn_type = ConnType::Socket,
+            ));
+        }
+        types = types.child(Self::chip(
+            cx,
+            ("ds-ct", 2),
+            "URL only",
+            form.conn_type == ConnType::Url,
+            |f| f.conn_type = ConnType::Url,
+        ));
+        page = page.child(lrow("Connection type:", types.into_any_element()));
+        match form.conn_type {
+            ConnType::Default => {
+                page = page.child(lrow(
+                    "Host:",
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(div().flex_1().child(Input::new(&form.host)))
+                        .child(div().text_color(rgb(MUTED)).child("Port:"))
+                        .child(div().w(px(90.)).child(Input::new(&form.port)))
+                        .into_any_element(),
+                ));
+            }
+            ConnType::Socket => {
+                page = page.child(self.file_row(cx, "ds-sock-browse", "Socket:", &form.socket));
+            }
+            ConnType::Url => {
+                page = page.child(lrow("URL:", Input::new(&form.url).into_any_element()));
+                page = page.child(hint("Used as typed. User, password and database below override what the URL carries."));
+            }
+        }
+        page = page.child(lrow(
+            "Authentication:",
+            div()
+                .flex()
+                .gap_1()
+                .child(Self::chip(
+                    cx,
+                    ("ds-auth", 0),
+                    "User & Password",
+                    form.auth == Auth::Password,
+                    |f| f.auth = Auth::Password,
+                ))
+                .child(Self::chip(
+                    cx,
+                    ("ds-auth", 1),
+                    "No auth",
+                    form.auth == Auth::None,
+                    |f| f.auth = Auth::None,
+                ))
+                .into_any_element(),
+        ));
+        if form.auth == Auth::Password {
+            page = page
+                .child(lrow("User:", Input::new(&form.user).into_any_element()))
+                .child(lrow(
+                    "Password:",
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .child(Input::new(&form.password).mask_toggle()),
+                        )
+                        .child(div().text_color(rgb(MUTED)).child("Save:"))
+                        .child(Self::chip(
+                            cx,
+                            ("ds-save", 0),
+                            "Forever",
+                            form.save_password == SavePassword::Forever,
+                            |f| f.save_password = SavePassword::Forever,
+                        ))
+                        .child(Self::chip(
+                            cx,
+                            ("ds-save", 1),
+                            "Until restart",
+                            form.save_password == SavePassword::Session,
+                            |f| f.save_password = SavePassword::Session,
+                        ))
+                        .child(Self::chip(
+                            cx,
+                            ("ds-save", 2),
+                            "Never",
+                            form.save_password == SavePassword::Never,
+                            |f| f.save_password = SavePassword::Never,
+                        ))
+                        .into_any_element(),
+                ));
+            if form.save_password != SavePassword::Forever {
+                page = page.child(hint("The password is not written to disk. After a restart, type it again here before connecting."));
+            }
+        }
+        page = page.child(lrow(
+            "Database:",
+            Input::new(&form.database).into_any_element(),
+        ));
+        if form.conn_type != ConnType::Url {
+            let preview = self
+                .form_config(cx)
+                .map(|c| c.preview_url())
+                .unwrap_or_default();
+            page = page
+                .child(lrow(
+                    "URL:",
+                    div()
+                        .px_2()
+                        .h(px(28.))
+                        .flex()
+                        .items_center()
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(rgb(POPUP_BORDER))
+                        .text_color(rgb(MUTED))
+                        .child(preview)
+                        .into_any_element(),
+                ))
+                .child(hint(
+                    "Built from the fields above. Choose \"URL only\" to enter your own.",
+                ));
+        }
+        page
+    }
+
+    fn tab_options(&self, form: &DsForm, cx: &mut Context<Self>) -> Div {
+        let mut page = div().flex().flex_col().gap_3().child(section("Connection"));
+        let ro_note = match form.kind {
+            Kind::Postgres | Kind::MySql | Kind::MariaDb | Kind::Sqlite => "",
+            _ => "Not enforced by this engine's native connector.",
+        };
+        page = page.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(Self::check(
+                    cx,
+                    "ds-ro",
+                    "Read-only",
+                    form.read_only,
+                    |f, on| f.read_only = on,
+                ))
+                .child(div().text_xs().text_color(rgb(FAINT)).child(ro_note)),
+        );
+        if form.kind.is_sql() {
+            page = page.child(lrow(
+                "Transaction control:",
+                div()
+                    .flex()
+                    .gap_1()
+                    .child(Self::chip(cx, ("ds-tx", 0), "Auto", !form.manual_tx, |f| {
+                        f.manual_tx = false
+                    }))
+                    .child(Self::chip(
+                        cx,
+                        ("ds-tx", 1),
+                        "Manual",
+                        form.manual_tx,
+                        |f| f.manual_tx = true,
+                    ))
+                    .into_any_element(),
+            ));
+        }
+        if matches!(form.kind, Kind::Postgres | Kind::MySql | Kind::MariaDb) {
+            page = page.child(lrow(
+                "Time zone:",
+                Input::new(&form.time_zone).into_any_element(),
+            ));
+        }
+        page.child(lrow(
+            "Startup script:",
+            Input::new(&form.startup).into_any_element(),
+        ))
+        .child(hint(match form.kind {
+            Kind::Redis => "Redis commands, one per line, run right after connecting.",
+            Kind::Mongo => "mongosh-style statements run right after connecting.",
+            _ => "SQL run right after every connection, e.g. SET search_path TO app.",
+        }))
+    }
+
+    fn tab_ssh_ssl(&self, form: &DsForm, cx: &mut Context<Self>) -> Div {
+        use db::SshAuth;
+        let ssh_on = form.ssh_enabled;
+        let ssl_on = form.ssl != Ssl::Disable;
+        let dim = |on: bool, content: Div| if on { content } else { content.opacity(0.45) };
+        let mut page = div().flex().flex_col().gap_3().child(Self::check(
+            cx,
+            "ds-ssh",
+            "Use SSH tunnel",
+            ssh_on,
+            |f, on| f.ssh_enabled = on,
+        ));
+        let mut ssh = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(lrow(
+                "SSH host:",
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().flex_1().child(Input::new(&form.ssh_host)))
+                    .child(div().text_color(rgb(MUTED)).child("Port:"))
+                    .child(div().w(px(80.)).child(Input::new(&form.ssh_port)))
+                    .into_any_element(),
+            ))
+            .child(lrow("User:", Input::new(&form.ssh_user).into_any_element()))
+            .child(lrow(
+                "Authentication:",
+                div()
+                    .flex()
+                    .gap_1()
+                    .child(Self::chip(
+                        cx,
+                        ("ds-sshauth", 0),
+                        "Key pair",
+                        form.ssh_auth == SshAuth::Key,
+                        |f| f.ssh_auth = SshAuth::Key,
+                    ))
+                    .child(Self::chip(
+                        cx,
+                        ("ds-sshauth", 1),
+                        "Password",
+                        form.ssh_auth == SshAuth::Password,
+                        |f| f.ssh_auth = SshAuth::Password,
+                    ))
+                    .child(Self::chip(
+                        cx,
+                        ("ds-sshauth", 2),
+                        "SSH agent",
+                        form.ssh_auth == SshAuth::Agent,
+                        |f| f.ssh_auth = SshAuth::Agent,
+                    ))
+                    .into_any_element(),
+            ));
+        if form.ssh_auth == SshAuth::Key {
+            ssh = ssh.child(self.file_row(cx, "ds-ssh-key", "Private key:", &form.ssh_key));
+        }
+        if form.ssh_auth != SshAuth::Agent {
+            ssh = ssh.child(lrow(
+                if form.ssh_auth == SshAuth::Key {
+                    "Passphrase:"
+                } else {
+                    "Password:"
+                },
+                Input::new(&form.ssh_secret)
+                    .mask_toggle()
+                    .into_any_element(),
+            ));
+        }
+        ssh = ssh
+            .child(lrow(
+                "Local port:",
+                div().text_color(rgb(MUTED)).child("<Dynamic>").into_any_element(),
+            ))
+            .child(hint("Uses the system ssh client; the tunnel opens when the data source connects. The host above is resolved from the SSH server."));
+        page = page.child(dim(ssh_on, ssh));
+        page = page.child(div().h(px(1.)).bg(rgb(POPUP_BORDER)));
+        page = page.child(Self::check(cx, "ds-ssl", "Use SSL", ssl_on, |f, on| {
+            f.ssl = if on { Ssl::Prefer } else { Ssl::Disable }
+        }));
+        let mut modes = div().flex().gap_1();
+        for (index, mode) in Ssl::MODES.into_iter().enumerate() {
+            modes = modes.child(Self::chip(
+                cx,
+                ("ds-sslmode", index),
+                mode.label(),
+                form.ssl == mode,
+                move |f| f.ssl = mode,
+            ));
+        }
+        let ssl = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(self.file_row(cx, "ds-ca", "CA file:", &form.ca_file))
+            .child(self.file_row(cx, "ds-cert", "Client certificate:", &form.client_cert))
+            .child(self.file_row(cx, "ds-key", "Client key:", &form.client_key))
+            .child(lrow("Mode:", modes.into_any_element()))
+            .child(hint(match form.ssl {
+                Ssl::Prefer => "Use TLS when the server offers it, without checking its certificate.",
+                Ssl::Require => "TLS is required; the certificate is not checked.",
+                Ssl::VerifyCa => "TLS is required and the certificate must chain to the CA file (or the system store).",
+                Ssl::VerifyFull => "Like Verify CA, and the host name must match the certificate.",
+                Ssl::Disable => "",
+            }))
+            .child(hint(match form.kind {
+                Kind::MySql | Kind::MariaDb => "MySQL/MariaDB: client certificates are not supported yet; the CA file is.",
+                Kind::Redis | Kind::Mongo => "Prefer is the same as no TLS here; pick Require or a Verify mode for TLS.",
+                _ => "",
+            }));
+        page.child(dim(ssl_on, ssl))
+    }
+
+    fn tab_schemas(&self, form: &DsForm, cx: &mut Context<Self>) -> Div {
+        let toolbar = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                tool_button(
+                    "ds-sch-refresh",
+                    IconName::RefreshCw,
+                    "Load schemas from the server",
+                    false,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if let Some(Modal::DataSource(form)) = &mut this.modal {
+                        form.schema_list = None;
+                        form.schema_error = None;
+                    }
+                    this.load_form_schemas(cx);
+                })),
+            )
+            .child(div().flex_1())
+            .child(div().w(px(240.)).child(Input::new(&form.schema_search)));
+        let query = form.schema_search.read(cx).value().to_lowercase();
+        let mut list = div()
+            .id("ds-schema-list")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .border_1()
+            .border_color(rgb(POPUP_BORDER))
+            .rounded(px(6.))
+            .p_1();
+        match (&form.schema_list, &form.schema_error) {
+            (_, Some(error)) => {
+                list = list.child(div().p_3().text_color(rgb(ERROR)).child(error.clone()));
+            }
+            (None, None) => {
+                list = list.child(div().p_3().text_color(rgb(MUTED)).child(
+                    if form.schema_loading {
+                        "Loading…"
+                    } else {
+                        "Press refresh to load the list."
+                    },
+                ));
+            }
+            (Some(all), None) => {
+                list = list.child(div().h(px(28.)).px_2().flex().items_center().child(
+                    Self::check(
+                        cx,
+                        "ds-all-schemas",
+                        "All schemas",
+                        form.all_schemas,
+                        |f, on| f.all_schemas = on,
+                    ),
+                ));
+                for (index, name) in all.iter().enumerate() {
+                    if !query.is_empty() && !name.to_lowercase().contains(&query) {
+                        continue;
+                    }
+                    let checked = form.all_schemas || form.schemas.contains(name);
+                    let toggle = name.clone();
+                    list = list.child(
+                        div().h(px(26.)).px_2().flex().items_center().child(
+                            Checkbox::new(("ds-schema", index))
+                                .label(name.clone())
+                                .checked(checked)
+                                .on_click(cx.listener(move |this, on: &bool, _, cx| {
+                                    if let Some(Modal::DataSource(f)) = &mut this.modal {
+                                        if f.all_schemas {
+                                            f.all_schemas = false;
+                                            f.schemas = f.schema_list.clone().unwrap_or_default();
+                                        }
+                                        f.schemas.retain(|s| *s != toggle);
+                                        if *on {
+                                            f.schemas.push(toggle.clone());
+                                        }
+                                        f.test = None;
+                                    }
+                                    cx.notify();
+                                })),
+                        ),
+                    );
+                }
+            }
+        }
+        let summary = if form.all_schemas {
+            "Every non-system schema is shown.".to_owned()
+        } else if form.schemas.is_empty() {
+            "Nothing ticked: only the default schema is shown.".to_owned()
+        } else {
+            format!("{} selected.", form.schemas.len())
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .h_full()
+            .child(toolbar)
+            .child(list)
+            .child(hint_wide(summary))
+            .child(lrow(
+                "Object filter:",
+                Input::new(&form.object_filter).into_any_element(),
+            ))
+    }
+
+    fn tab_advanced(&self, form: &DsForm) -> Div {
+        let mut table = div()
+            .flex()
+            .flex_col()
+            .border_1()
+            .border_color(rgb(POPUP_BORDER))
+            .rounded(px(6.))
+            .child(
+                div()
+                    .h(px(28.))
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .text_color(rgb(MUTED))
+                    .border_b_1()
+                    .border_color(rgb(POPUP_BORDER))
+                    .child(div().w(px(160.)).child("Name"))
+                    .child(div().w(px(220.)).child("Value"))
+                    .child("Description"),
+            );
+        for ((name, input), (_, _, description)) in form.props.iter().zip(form.kind.properties()) {
+            table = table.child(
+                div()
+                    .min_h(px(34.))
+                    .px_3()
+                    .py_1()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(div().w(px(160.)).child(*name))
+                    .child(div().w(px(220.)).child(Input::new(input)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(rgb(FAINT))
+                            .child(*description),
+                    ),
+            );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(table)
+            .child(hint_wide(
+            "Empty values use the driver default. These are applied when the data source connects."
+                .into(),
+        ))
     }
 
     fn ds_dialog(&self, form: &DsForm, cx: &mut Context<Self>) -> AnyElement {
@@ -399,7 +1054,17 @@ impl Workspace {
                 .child(icon(kind_icon(kind), 14., kind_color(kind)))
                 .child(name)
         };
-        let mut list = div().flex().flex_col().gap(px(2.)).p_2();
+        let mut list = div().flex().flex_col().gap(px(2.)).px_2().pb_2();
+        list = list.child(
+            div()
+                .h(px(24.))
+                .px_2()
+                .text_xs()
+                .flex()
+                .items_center()
+                .text_color(rgb(FAINT))
+                .child("Project Data Sources"),
+        );
         for source in &self.sources {
             let id = source.cfg.id;
             list = list.child(
@@ -421,7 +1086,7 @@ impl Workspace {
             ));
         }
         let left = div()
-            .w(px(200.))
+            .w(px(210.))
             .flex_shrink_0()
             .flex()
             .flex_col()
@@ -429,7 +1094,7 @@ impl Workspace {
             .border_color(rgb(POPUP_BORDER))
             .child(
                 div()
-                    .h(px(34.))
+                    .h(px(36.))
                     .px_2()
                     .flex()
                     .items_center()
@@ -474,173 +1139,76 @@ impl Workspace {
             (None, false) => div(),
         };
 
-        let row = |label: &'static str, content: AnyElement| {
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(field_label(label))
-                .child(div().flex_1().min_w_0().child(content))
-        };
-        let hint_row = |text: &'static str| {
-            div().flex().gap_2().child(div().w(px(72.))).child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_xs()
-                    .text_color(rgb(FAINT))
-                    .child(text),
-            )
-        };
-
-        let mut types = div().flex().flex_wrap().gap_1();
-        for kind in Kind::ALL {
-            let selected = form.kind == kind;
-            let locked = form.editing.is_some() && !selected;
-            types = types.child(
-                choice(("ds-kind", kind as usize), kind.label(), selected)
-                    .when(locked, |c| c.opacity(0.4))
-                    .when(form.editing.is_none(), |c| {
-                        c.on_click(cx.listener(move |this, _, window, cx| {
-                            this.set_form_kind(kind, window, cx)
-                        }))
-                    }),
+        let remote = form.kind != Kind::Sqlite;
+        let mut tabs = div().flex().gap_1();
+        let mut shown = vec![(DsTab::General, "General"), (DsTab::Options, "Options")];
+        if remote {
+            shown.extend([
+                (DsTab::Ssh, "SSH/SSL"),
+                (DsTab::Schemas, "Schemas"),
+                (DsTab::Advanced, "Advanced"),
+            ]);
+        }
+        for (index, (tab, label)) in shown.into_iter().enumerate() {
+            tabs = tabs.child(
+                choice(("ds-tab", index), label, form.tab == tab)
+                    .on_click(cx.listener(move |this, _, _, cx| this.set_tab(tab, cx))),
             );
         }
-
-        let mut right = div()
+        let body = match form.tab {
+            DsTab::General => self.tab_general(form, cx),
+            DsTab::Options => self.tab_options(form, cx),
+            DsTab::Ssh if remote => self.tab_ssh_ssl(form, cx),
+            DsTab::Schemas if remote => self.tab_schemas(form, cx),
+            DsTab::Advanced if remote => self.tab_advanced(form),
+            _ => self.tab_general(form, cx),
+        };
+        let right = div()
             .flex_1()
             .min_w_0()
-            .p_4()
             .flex()
             .flex_col()
-            .gap_3()
-            .child(row("Name:", Input::new(&form.name).into_any_element()))
-            .child(row("Type:", types.into_any_element()));
-
-        if form.kind == Kind::Sqlite {
-            right = right
-                .child(row(
-                    "File:",
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(div().flex_1().child(Input::new(&form.path)))
-                        .child(tool_button("ds-browse", IconName::FolderOpen, "Choose a database file", false).on_click(cx.listener(|this, _, window, cx| this.browse_path(window, cx))))
-                        .into_any_element(),
-                ))
-                .child(hint_row("Type a path, use ~/ for your home folder, or :memory: for a temporary database. A file that does not exist is created when you connect."));
-        } else {
-            right = right
-                .child(row(
-                    "Host:",
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(div().flex_1().child(Input::new(&form.host)))
-                        .child(div().text_color(rgb(MUTED)).child("Port:"))
-                        .child(div().w(px(90.)).child(Input::new(&form.port)))
-                        .into_any_element(),
-                ))
-                .child(row("User:", Input::new(&form.user).into_any_element()))
-                .child(row(
-                    "Password:",
-                    Input::new(&form.password).mask_toggle().into_any_element(),
-                ))
-                .child(row(
-                    match form.kind {
-                        Kind::Redis => "Database:",
-                        Kind::Postgres => "Database:",
-                        _ => "Database:",
-                    },
-                    Input::new(&form.database).into_any_element(),
-                ));
-            if matches!(form.kind, Kind::Mongo | Kind::Redis) {
-                right = right.child(row("URL:", Input::new(&form.url).into_any_element()));
-            }
-            let mut ssl = div().flex().gap_1();
-            for (value, label) in [
-                (Ssl::Disable, "Disable"),
-                (Ssl::Prefer, "Prefer"),
-                (Ssl::Require, "Require"),
-            ] {
-                ssl = ssl.child(
-                    choice(("ds-ssl", value as usize), label, form.ssl == value).on_click(
-                        cx.listener(move |this, _, _, cx| {
-                            if let Some(Modal::DataSource(form)) = &mut this.modal {
-                                form.ssl = value;
-                                form.test = None;
-                            }
-                            cx.notify();
-                        }),
-                    ),
-                );
-            }
-            right = right.child(row("SSL:", ssl.into_any_element()));
-            if let Some(id) = form.editing {
-                right = right.child(row(
-                    "Schemas:",
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_3()
-                        .child(
-                            dialog_button("ds-schemas", "Choose Schemas…", false)
-                                .on_click(Self::on_act(cx, Act::PickSchemas(id))),
-                        )
-                        .child(div().text_xs().text_color(rgb(FAINT)).child(
-                            if form.schemas.is_empty() {
-                                "Default only".to_owned()
-                            } else {
-                                format!("{} selected", form.schemas.len())
-                            },
-                        ))
-                        .into_any_element(),
-                ));
-            }
-            right = right.child(hint_row(match form.kind {
-                Kind::Postgres => "Supports PostgreSQL 9.4 and newer (SCRAM-SHA-256, md5 and trust). Leave Database empty to use the user name.",
-                Kind::MySql | Kind::MariaDb => "Supports MySQL 5.5 – 9.x and MariaDB 10.x – 11.x. Leave Database empty to browse every database.",
-                Kind::Mongo => "Supports MongoDB 4.0 and newer. Authenticates against the admin database. A URL (mongodb:// or mongodb+srv://) overrides host and port.",
-                Kind::Redis => "Supports Redis 5 – 8 and Valkey. Database is the numeric index (0–15). A URL (redis:// or rediss://) overrides host and port.",
-                Kind::Sqlite => "",
-            }));
-        }
-        if form.kind == Kind::Sqlite {
-            right = right.child(
-                div().flex().gap_2().child(div().w(px(72.))).child(
-                    Checkbox::new("ds-ro")
-                        .label("Open file read-only")
-                        .checked(form.read_only)
-                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                            if let Some(Modal::DataSource(form)) = &mut this.modal {
-                                form.read_only = *checked;
-                                form.test = None;
-                            }
-                            cx.notify();
-                        })),
-                ),
+            .child(
+                div()
+                    .p_4()
+                    .pb_2()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(lrow("Name:", Input::new(&form.name).into_any_element()))
+                    .child(tabs),
+            )
+            .child(
+                div()
+                    .id("ds-body")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .px_4()
+                    .py_2()
+                    .child(body),
+            )
+            .child(
+                div()
+                    .min_h(px(46.))
+                    .px_4()
+                    .py_2()
+                    .flex()
+                    .items_start()
+                    .gap_3()
+                    .border_t_1()
+                    .border_color(rgb(POPUP_BORDER))
+                    .child(
+                        dialog_button("ds-test", "Test Connection", false)
+                            .on_click(cx.listener(|this, _, _, cx| this.test_ds_form(cx))),
+                    )
+                    .child(div().flex_1().min_w_0().pt(px(4.)).child(status)),
             );
-        }
-        right = right.child(
-            div()
-                .mt_2()
-                .flex()
-                .items_start()
-                .gap_3()
-                .child(
-                    dialog_button("ds-test", "Test Connection", false)
-                        .on_click(cx.listener(|this, _, _, cx| this.test_ds_form(cx))),
-                )
-                .child(status),
-        );
 
         div()
             .flex()
             .flex_col()
-            .h(px(500.))
+            .h(px(620.))
             .child(
                 div()
                     .h(px(40.))
@@ -1700,4 +2268,42 @@ impl Workspace {
             .children(menu)
             .into_any_element()
     }
+}
+
+fn lrow(label: &'static str, content: AnyElement) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .child(
+            div()
+                .w(px(130.))
+                .flex_shrink_0()
+                .text_color(rgb(MUTED))
+                .child(label),
+        )
+        .child(div().flex_1().min_w_0().child(content))
+}
+
+fn hint(text: &'static str) -> Div {
+    hint_wide(text.to_owned())
+}
+
+fn hint_wide(text: String) -> Div {
+    div()
+        .flex()
+        .gap_2()
+        .child(div().w(px(130.)).flex_shrink_0())
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_xs()
+                .text_color(rgb(FAINT))
+                .child(text),
+        )
+}
+
+fn section(title: &'static str) -> Div {
+    div().font_weight(FontWeight::SEMIBOLD).child(title)
 }

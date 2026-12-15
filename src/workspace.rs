@@ -163,9 +163,19 @@ pub struct Menu {
     pub open_sub: Option<usize>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DsTab {
+    General,
+    Options,
+    Ssh,
+    Schemas,
+    Advanced,
+}
+
 pub struct DsForm {
     pub editing: Option<u64>,
     pub kind: Kind,
+    pub tab: DsTab,
     pub name: Entity<InputState>,
     pub host: Entity<InputState>,
     pub port: Entity<InputState>,
@@ -174,9 +184,34 @@ pub struct DsForm {
     pub database: Entity<InputState>,
     pub url: Entity<InputState>,
     pub path: Entity<InputState>,
+    pub socket: Entity<InputState>,
+    pub ssh_host: Entity<InputState>,
+    pub ssh_port: Entity<InputState>,
+    pub ssh_user: Entity<InputState>,
+    pub ssh_key: Entity<InputState>,
+    pub ssh_secret: Entity<InputState>,
+    pub ca_file: Entity<InputState>,
+    pub client_cert: Entity<InputState>,
+    pub client_key: Entity<InputState>,
+    pub time_zone: Entity<InputState>,
+    pub startup: Entity<InputState>,
+    pub object_filter: Entity<InputState>,
+    pub schema_search: Entity<InputState>,
+    pub props: Vec<(&'static str, Entity<InputState>)>,
+    pub conn_type: db::ConnType,
+    pub auth: db::Auth,
+    pub save_password: db::SavePassword,
     pub ssl: Ssl,
+    pub ssh_enabled: bool,
+    pub ssh_auth: db::SshAuth,
     pub read_only: bool,
+    pub manual_tx: bool,
+    pub all_schemas: bool,
     pub schemas: Vec<String>,
+    /// Every schema the server offers, once loaded from the Schemas tab.
+    pub schema_list: Option<Vec<String>>,
+    pub schema_error: Option<String>,
+    pub schema_loading: bool,
     pub testing: bool,
     pub test: Option<Result<String, String>>,
 }
@@ -619,7 +654,7 @@ impl Workspace {
             sort: None,
             running: false,
             run_when_ready: false,
-            manual_tx: false,
+            manual_tx: self.source(source).is_some_and(|s| s.cfg.manual_tx),
             in_tx: false,
         });
         self.active = self.tabs.len() - 1;
@@ -915,6 +950,7 @@ impl Workspace {
         source.conn = None;
         source.schema.clear();
         source.load = Load::Inactive;
+        dbcraft::net::close_tunnel(id);
         let name = source.cfg.name.clone();
         for tab in self.tabs.iter_mut().filter(|t| t.source == id) {
             tab.in_tx = false;

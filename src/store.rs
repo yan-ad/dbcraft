@@ -1,6 +1,6 @@
 //! Project folder persistence (`~/DBCraftProjects/default`) and git helpers.
 
-use crate::db::{DataSource, Limits};
+use crate::db::{DataSource, Limits, SavePassword};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -57,7 +57,19 @@ pub fn load_sources(dir: &Path) -> Vec<DataSource> {
 }
 
 pub fn save_sources(dir: &Path, sources: &[DataSource]) -> Result<(), String> {
-    write_json(dir, "datasources.json", sources)
+    // Only "Forever" passwords reach the disk.
+    let stored: Vec<DataSource> = sources
+        .iter()
+        .map(|source| {
+            let mut source = source.clone();
+            if source.save_password != SavePassword::Forever {
+                source.password.clear();
+                source.ssh.secret.clear();
+            }
+            source
+        })
+        .collect();
+    write_json(dir, "datasources.json", &stored)
 }
 
 pub fn load_settings(dir: &Path) -> Settings {

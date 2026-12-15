@@ -10,6 +10,7 @@ use std::{
 };
 
 use crate::drivers::{mongo, mysql, postgres, redis, sqlite};
+use crate::net;
 
 pub const MEMORY: &str = ":memory:";
 pub const DEFAULT_SQL: &str = "-- Explore your local workspace\nSELECT id, name, email, country, plan\nFROM customers\nORDER BY id;";
@@ -197,6 +198,89 @@ impl Kind {
         }
     }
 
+    /// What the driver speaks and which servers it supports, for the General tab.
+    pub fn driver_note(self) -> &'static str {
+        match self {
+            Kind::Postgres => {
+                "PostgreSQL 9.4 and newer, native wire protocol (SCRAM-SHA-256, md5, trust)."
+            }
+            Kind::MySql => {
+                "MySQL 5.5 – 9.x, native protocol (caching_sha2, sha256, native password)."
+            }
+            Kind::MariaDb => {
+                "MariaDB 10.x – 11.x, native protocol (ed25519, parsec, native password)."
+            }
+            Kind::Mongo => {
+                "MongoDB 4.0 and newer, native driver. Authenticates against admin unless authSource is set."
+            }
+            Kind::Redis => {
+                "Redis 5 – 8 and Valkey, native RESP protocol. Database is the numeric index (0–15)."
+            }
+            Kind::Sqlite => "SQLite, embedded.",
+        }
+    }
+
+    /// Driver parameters of the Advanced tab: name, default shown as placeholder, description.
+    pub fn properties(self) -> &'static [(&'static str, &'static str, &'static str)] {
+        const TIMEOUT: (&str, &str, &str) = (
+            "connect_timeout",
+            "10",
+            "Seconds to wait for the TCP connection and handshake.",
+        );
+        match self {
+            Kind::Postgres => &[
+                TIMEOUT,
+                (
+                    "application_name",
+                    "dbcraft",
+                    "Name shown in pg_stat_activity.",
+                ),
+                (
+                    "options",
+                    "",
+                    "Server options, e.g. -c search_path=app,public",
+                ),
+            ],
+            Kind::MySql | Kind::MariaDb => &[
+                TIMEOUT,
+                (
+                    "character_set",
+                    "utf8mb4",
+                    "Connection character set (SET NAMES).",
+                ),
+                (
+                    "sql_mode",
+                    "",
+                    "Session sql_mode; empty keeps the server default.",
+                ),
+            ],
+            Kind::Mongo => &[
+                TIMEOUT,
+                (
+                    "authSource",
+                    "admin",
+                    "Database holding the user's credentials.",
+                ),
+                (
+                    "replicaSet",
+                    "",
+                    "Replica set name; also turns off direct connection.",
+                ),
+                ("readPreference", "", "primary, secondary, nearest…"),
+                (
+                    "appName",
+                    "dbcraft",
+                    "Application name reported to the server.",
+                ),
+            ],
+            Kind::Redis => &[
+                TIMEOUT,
+                ("client_name", "", "Name set with CLIENT SETNAME."),
+            ],
+            Kind::Sqlite => &[],
+        }
+    }
+
     pub fn console_hint(self) -> &'static str {
         match self {
             Kind::Mongo => "// Example: db.getCollection(\"users\").find({}).limit(10)\nshow dbs",
@@ -213,6 +297,97 @@ pub enum Ssl {
     #[default]
     Prefer,
     Require,
+    /// Verify the certificate chain but not the host name.
+    VerifyCa,
+    /// Verify the chain and that the certificate matches the host.
+    VerifyFull,
+}
+
+impl Ssl {
+    pub const MODES: [Ssl; 4] = [Ssl::Prefer, Ssl::Require, Ssl::VerifyCa, Ssl::VerifyFull];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Ssl::Disable => "Disable",
+            Ssl::Prefer => "Prefer",
+            Ssl::Require => "Require",
+            Ssl::VerifyCa => "Verify CA",
+            Ssl::VerifyFull => "Verify full",
+        }
+    }
+
+    pub fn verifies(self) -> bool {
+        matches!(self, Ssl::VerifyCa | Ssl::VerifyFull)
+    }
+}
+
+/// How the General tab addresses the server.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ConnType {
+    #[default]
+    Default,
+    Socket,
+    Url,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Auth {
+    #[default]
+    Password,
+    None,
+}
+
+/// Where the password lives after the data source dialog closes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SavePassword {
+    #[default]
+    Forever,
+    /// Kept in memory until the app quits.
+    Session,
+    Never,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SshAuth {
+    #[default]
+    Key,
+    Password,
+    Agent,
+}
+
+fn ssh_port() -> u16 {
+    22
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Ssh {
+    pub enabled: bool,
+    pub host: String,
+    #[serde(default = "ssh_port")]
+    pub port: u16,
+    pub user: String,
+    pub auth: SshAuth,
+    pub key_file: String,
+    /// The SSH password, or the passphrase of the key file.
+    pub secret: String,
+}
+
+impl Default for Ssh {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            host: String::new(),
+            port: 22,
+            user: String::new(),
+            auth: SshAuth::Key,
+            key_file: String::new(),
+            secret: String::new(),
+        }
+    }
 }
 
 /// A data source shown in the Database Explorer.
@@ -246,9 +421,86 @@ pub struct DataSource {
     /// Extra schemas / databases to introspect besides the default one.
     #[serde(default)]
     pub schemas: Vec<String>,
+    #[serde(default)]
+    pub conn_type: ConnType,
+    /// Unix socket path (PostgreSQL directory or MySQL socket file).
+    #[serde(default)]
+    pub socket: String,
+    #[serde(default)]
+    pub auth: Auth,
+    #[serde(default)]
+    pub save_password: SavePassword,
+    #[serde(default)]
+    pub ca_file: String,
+    #[serde(default)]
+    pub client_cert: String,
+    #[serde(default)]
+    pub client_key: String,
+    #[serde(default)]
+    pub ssh: Ssh,
+    /// Start new consoles with manual transaction control.
+    #[serde(default)]
+    pub manual_tx: bool,
+    #[serde(default)]
+    pub time_zone: String,
+    #[serde(default)]
+    pub startup_script: String,
+    /// Show every schema the server offers (system ones excluded).
+    #[serde(default)]
+    pub all_schemas: bool,
+    /// Comma separated glob patterns; only matching objects are listed.
+    #[serde(default)]
+    pub object_filter: String,
+    /// Driver parameters from the Advanced tab; empty values mean "default".
+    #[serde(default)]
+    pub props: std::collections::BTreeMap<String, String>,
 }
 
 impl DataSource {
+    /// A non-empty driver parameter from the Advanced tab.
+    pub fn prop(&self, name: &str) -> Option<&str> {
+        self.props
+            .get(name)
+            .map(|v| v.trim())
+            .filter(|v| !v.is_empty())
+    }
+
+    /// The URL the General tab fields add up to, for display.
+    pub fn preview_url(&self) -> String {
+        let scheme = match self.kind {
+            Kind::Postgres => "postgresql",
+            Kind::MySql => "mysql",
+            Kind::MariaDb => "mariadb",
+            Kind::Mongo => "mongodb",
+            Kind::Redis => "redis",
+            Kind::Sqlite => return String::new(),
+        };
+        let host = if self.host.is_empty() {
+            "localhost"
+        } else {
+            &self.host
+        };
+        let port = if self.port == 0 {
+            self.kind.default_port()
+        } else {
+            self.port
+        };
+        let database = if self.database.is_empty() {
+            String::new()
+        } else {
+            self.database.clone()
+        };
+        format!("{scheme}://{host}:{port}/{database}")
+    }
+
+    pub fn connect_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(
+            self.prop("connect_timeout")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(10),
+        )
+    }
+
     pub fn demo() -> Self {
         Self::blank(1, "Demo", Kind::Sqlite)
     }
@@ -272,6 +524,20 @@ impl DataSource {
             url: String::new(),
             ssl: Ssl::Prefer,
             schemas: Vec::new(),
+            conn_type: ConnType::Default,
+            socket: String::new(),
+            auth: Auth::Password,
+            save_password: SavePassword::Forever,
+            ca_file: String::new(),
+            client_cert: String::new(),
+            client_key: String::new(),
+            ssh: Ssh::default(),
+            manual_tx: false,
+            time_zone: String::new(),
+            startup_script: String::new(),
+            all_schemas: false,
+            object_filter: String::new(),
+            props: Default::default(),
         }
     }
 
@@ -422,6 +688,7 @@ impl TableInfo {
     }
 }
 
+#[derive(Debug)]
 pub struct TestReport {
     pub version: String,
     pub elapsed: Duration,
@@ -453,13 +720,75 @@ pub enum Conn {
 }
 
 pub fn open(source: &DataSource) -> Result<Conn, String> {
-    Ok(match source.kind {
+    let (conn, tunnel) = open_inner(source)?;
+    if let Some(tunnel) = tunnel {
+        net::keep_tunnel(source.id, tunnel);
+    } else {
+        net::close_tunnel(source.id);
+    }
+    Ok(conn)
+}
+
+fn open_inner(source: &DataSource) -> Result<(Conn, Option<net::Tunnel>), String> {
+    let tunnel = net::tunnel_for(source)?;
+    let effective = net::through(source, tunnel.as_ref());
+    let source = &effective;
+    // A saved "no authentication" source never sends credentials.
+    let mut conn = match source.kind {
         Kind::Sqlite => Conn::Sqlite(sqlite::open(source)?),
         Kind::Postgres => Conn::Postgres(postgres::connect(source)?),
         Kind::MySql | Kind::MariaDb => Conn::MySql(mysql::connect(source)?),
         Kind::Mongo => Conn::Mongo(mongo::connect(source)?),
         Kind::Redis => Conn::Redis(redis::connect(source)?),
-    })
+    };
+    startup(&mut conn, source)?;
+    Ok((conn, tunnel))
+}
+
+fn sql_text(value: &str) -> String {
+    format!("'{}'", value.replace('\\', "\\\\").replace('\'', "''"))
+}
+
+/// Applies the Options tab: read-only, time zone and the startup script.
+fn startup(conn: &mut Conn, source: &DataSource) -> Result<(), String> {
+    let mut script = Vec::new();
+    let zone = source.time_zone.trim();
+    match conn {
+        Conn::Postgres(_) => {
+            if source.read_only {
+                script.push("SET default_transaction_read_only = on".to_owned());
+            }
+            if !zone.is_empty() {
+                script.push(format!("SET TIME ZONE {}", sql_text(zone)));
+            }
+        }
+        Conn::MySql(_) => {
+            if source.read_only {
+                script.push("SET SESSION TRANSACTION READ ONLY".to_owned());
+            }
+            if !zone.is_empty() {
+                script.push(format!("SET time_zone = {}", sql_text(zone)));
+            }
+        }
+        _ => {}
+    }
+    let user_script = source.startup_script.trim();
+    if !user_script.is_empty() {
+        script.push(user_script.to_owned());
+    }
+    if script.is_empty() {
+        return Ok(());
+    }
+    let limits = Limits::default();
+    run(conn, &script.join(";\n"), limits, false)
+        .map(|_| ())
+        .map_err(|e| format!("Startup script failed: {e}"))
+}
+
+/// Lists the namespaces of a server for the dialog, without touching the live connection.
+pub fn list_for(source: &DataSource) -> Result<Vec<String>, String> {
+    let (mut conn, _tunnel) = open_inner(source)?;
+    list_schemas(&mut conn)
 }
 
 /// Checks a data source (for SQLite without creating missing files).
@@ -468,7 +797,7 @@ pub fn test(source: &DataSource) -> Result<TestReport, String> {
         return sqlite::test(source);
     }
     let start = std::time::Instant::now();
-    let conn = open(source)?;
+    let (conn, _tunnel) = open_inner(source)?;
     Ok(TestReport {
         version: conn.version(),
         elapsed: start.elapsed(),
@@ -489,13 +818,50 @@ impl Conn {
 }
 
 pub fn schema(conn: &mut Conn, source: &DataSource) -> Result<Vec<TableInfo>, String> {
-    match conn {
+    let mut effective;
+    let source = if source.all_schemas {
+        let hidden = [
+            "information_schema",
+            "pg_catalog",
+            "pg_toast",
+            "mysql",
+            "sys",
+            "performance_schema",
+            "admin",
+            "local",
+            "config",
+        ];
+        effective = source.clone();
+        effective.schemas = list_schemas(conn)?
+            .into_iter()
+            .filter(|s| {
+                !hidden.contains(&s.as_str())
+                    && !s.starts_with("pg_temp")
+                    && !s.starts_with("pg_toast")
+            })
+            .collect();
+        effective.all_schemas = false;
+        &effective
+    } else {
+        source
+    };
+    let mut tables = match conn {
         Conn::Sqlite(c) => sqlite::schema(c),
         Conn::Postgres(c) => postgres::schema(c, source),
         Conn::MySql(c) => mysql::schema(c, source),
         Conn::Mongo(c) => mongo::schema(c, source),
         Conn::Redis(c) => redis::schema(c, source),
+    }?;
+    let filter = source.object_filter.trim();
+    if !filter.is_empty() {
+        let patterns: Vec<&str> = filter
+            .split(',')
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .collect();
+        tables.retain(|t| patterns.iter().any(|p| net::glob(p, &t.label)));
     }
+    Ok(tables)
 }
 
 /// Every namespace the server offers, for the schema chooser.

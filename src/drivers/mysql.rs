@@ -6,7 +6,7 @@
 //! Timeouts use `max_execution_time` (MySQL) or `max_statement_time` (MariaDB).
 use crate::db::*;
 use mysql::{Conn, OptsBuilder, SslOpts, Value, prelude::Queryable};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 pub struct My {
     conn: Conn,
@@ -36,30 +36,61 @@ fn message(error: mysql::Error) -> String {
 }
 
 pub fn connect(source: &DataSource) -> Result<My, String> {
-    let mut options = OptsBuilder::new()
-        .ip_or_hostname(Some(if source.host.is_empty() {
-            "localhost"
-        } else {
-            &source.host
-        }))
-        .tcp_port(if source.port == 0 { 3306 } else { source.port })
-        .user(Some(if source.user.is_empty() {
+    let socket = source.conn_type == ConnType::Socket && !source.socket.trim().is_empty();
+    let base = if source.conn_type == ConnType::Url {
+        OptsBuilder::from_opts(
+            mysql::Opts::from_url(source.url.trim()).map_err(|e| format!("Invalid URL: {e}"))?,
+        )
+    } else {
+        OptsBuilder::new()
+    };
+    let by_url = source.conn_type == ConnType::Url;
+    let mut options = base
+        .tcp_connect_timeout(Some(source.connect_timeout()))
+        .prefer_socket(false);
+    if !by_url {
+        options = options
+            .ip_or_hostname(Some(if source.host.is_empty() {
+                "localhost"
+            } else {
+                &source.host
+            }))
+            .tcp_port(if source.port == 0 { 3306 } else { source.port });
+    }
+    if !by_url || !source.user.is_empty() {
+        options = options.user(Some(if source.user.is_empty() {
             "root"
         } else {
             &source.user
-        }))
-        .pass((!source.password.is_empty()).then_some(&source.password))
-        .db_name((!source.database.is_empty()).then_some(&source.database))
-        .tcp_connect_timeout(Some(Duration::from_secs(10)))
-        .prefer_socket(false);
-    options = match source.ssl {
-        Ssl::Disable => options,
-        Ssl::Prefer | Ssl::Require => options.ssl_opts(Some(
-            SslOpts::default()
-                .with_danger_accept_invalid_certs(true)
-                .with_danger_skip_domain_validation(true),
-        )),
+        }));
+    }
+    if source.auth == Auth::Password && !source.password.is_empty() {
+        options = options.pass(Some(&source.password));
+    }
+    if !source.database.is_empty() {
+        options = options.db_name(Some(&source.database));
+    }
+    if socket {
+        options = options
+            .socket(Some(
+                crate::net::expand(&source.socket)
+                    .to_string_lossy()
+                    .into_owned(),
+            ))
+            .prefer_socket(true);
+    }
+    let tls = |source: &DataSource| {
+        let mut opts = SslOpts::default()
+            .with_danger_accept_invalid_certs(!source.ssl.verifies())
+            .with_danger_skip_domain_validation(source.ssl != Ssl::VerifyFull);
+        if !source.ca_file.trim().is_empty() {
+            opts = opts.with_root_cert_path(Some(crate::net::expand(&source.ca_file)));
+        }
+        opts
     };
+    if source.ssl != Ssl::Disable && !socket {
+        options = options.ssl_opts(Some(tls(source)));
+    }
     let mut conn = match Conn::new(options.clone()) {
         Ok(conn) => conn,
         // `Prefer`: the server has no TLS, retry in plain text.
@@ -80,7 +111,19 @@ pub fn connect(source: &DataSource) -> Result<My, String> {
         .next()
         .unwrap_or_default()
         .to_owned();
-    let _ = conn.query_drop("SET NAMES utf8mb4");
+    let charset: String = source
+        .prop("character_set")
+        .filter(|c| c.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_'))
+        .unwrap_or("utf8mb4")
+        .to_owned();
+    let _ = conn.query_drop(format!("SET NAMES {charset}"));
+    if let Some(mode) = source.prop("sql_mode") {
+        conn.query_drop(format!(
+            "SET SESSION sql_mode = '{}'",
+            mode.replace('\'', "''")
+        ))
+        .map_err(message)?;
+    }
     Ok(My {
         conn,
         version,
