@@ -31,7 +31,6 @@ pub const PROJECT: u32 = 0xe06c4b;
 pub const DB_ICON: u32 = 0x548af7;
 pub const TABLE_ICON: u32 = 0x8c8f96;
 pub const KEY_ICON: u32 = 0xf2c55c;
-pub const FOLDER_ICON: u32 = 0x8c8f96;
 
 pub const UI_FONT: &str = ".SystemUIFont";
 pub const MONO_FONT: &str = "JetBrains Mono";

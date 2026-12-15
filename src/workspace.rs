@@ -79,7 +79,6 @@ pub enum Act {
     OpenNotifications,
     ToggleExplorer,
     ToggleResults,
-    ToggleFiles,
     ResetLayout,
     ToggleColumnTypes,
     ToggleSystemTables,
@@ -376,10 +375,7 @@ pub struct Workspace {
     pub selected_source: Option<u64>,
     pub selected_table: Option<(u64, String)>,
     pub show_explorer: bool,
-    pub show_files: bool,
     pub show_results: bool,
-    pub scratches_open: bool,
-    pub project_open: bool,
     pub copied: bool,
     pub menu: Option<Menu>,
     pub modal: Option<Modal>,
@@ -427,10 +423,7 @@ impl Workspace {
             selected_source: None,
             selected_table: None,
             show_explorer: true,
-            show_files: true,
             show_results: true,
-            scratches_open: true,
-            project_open: true,
             copied: false,
             menu: None,
             modal: None,
@@ -1909,10 +1902,8 @@ impl Workspace {
             }
             Act::ToggleExplorer => self.show_explorer = !self.show_explorer,
             Act::ToggleResults => self.show_results = !self.show_results,
-            Act::ToggleFiles => self.show_files = !self.show_files,
             Act::ResetLayout => {
                 self.show_explorer = true;
-                self.show_files = true;
                 self.show_results = true;
             }
             Act::ToggleColumnTypes => {
@@ -2128,19 +2119,6 @@ impl Workspace {
             .child(
                 tool_button("tb-results", IconName::Table2, "Results", self.show_results)
                     .on_click(Self::on_act(cx, Act::ToggleResults)),
-            )
-            .child(
-                tool_button("tb-files", IconName::Folder, "Files", self.show_files)
-                    .on_click(Self::on_act(cx, Act::ToggleFiles)),
-            )
-            .child(
-                tool_button(
-                    "tb-console",
-                    IconName::SquareTerminal,
-                    "New Query Console  ⌘T",
-                    false,
-                )
-                .on_click(Self::on_act(cx, Act::NewConsole(None))),
             )
             .child(
                 tool_button("tb-more", IconName::Ellipsis, "More", false)
@@ -2847,95 +2825,6 @@ impl Workspace {
     }
 
     // ---- files panel ------------------------------------------------------------------
-
-    fn files(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut tree = div()
-            .id("files-tree")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .py_1()
-            .flex()
-            .flex_col();
-        tree = tree.child(
-            tree_row(
-                "f-root",
-                0,
-                Some(self.project_open),
-                icon(IconName::Folder, 14., FOLDER_ICON),
-                "default",
-                false,
-            )
-            .child(hint("~/DBCraftProjects/default"))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.project_open = !this.project_open;
-                cx.notify();
-            }))
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(|this, event: &MouseDownEvent, _, cx| {
-                    let items = this.project_menu();
-                    this.open_menu(event.position, items, cx);
-                }),
-            ),
-        );
-        if self.project_open {
-            tree = tree.child(
-                tree_row(
-                    "f-scratches",
-                    1,
-                    Some(self.scratches_open),
-                    icon(IconName::SquareTerminal, 14., DB_ICON),
-                    "Scratches and Consoles",
-                    false,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.scratches_open = !this.scratches_open;
-                    cx.notify();
-                })),
-            );
-        }
-        if self.project_open && self.scratches_open {
-            for (index, tab) in self.tabs.iter().enumerate() {
-                let id = tab.id;
-                tree = tree.child(
-                    tree_row(
-                        SharedString::from(format!("f-tab-{id}")),
-                        2,
-                        None,
-                        icon(tab_icon(tab.kind), 13., tab_icon_color(tab.kind)),
-                        tab.file_name(),
-                        index == self.active,
-                    )
-                    .on_click(Self::on_act(cx, Act::GotoTab(id)))
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                            let items = this.tab_menu(id);
-                            this.open_menu(event.position, items, cx);
-                        }),
-                    ),
-                );
-            }
-        }
-        island()
-            .w(px(280.))
-            .flex_shrink_0()
-            .child(
-                div()
-                    .id("files-header")
-                    .h(px(38.))
-                    .px_3()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("Files")
-                    .child(icon(IconName::ChevronDown, 12., MUTED))
-                    .on_click(Self::menu_on_click(cx, |this| this.project_menu())),
-            )
-            .child(tree)
-    }
 
     pub fn tab_menu(&self, id: usize) -> Vec<MenuItem> {
         vec![
@@ -3825,8 +3714,7 @@ impl Render for Workspace {
                     .gap(px(6.))
                     .px(px(6.))
                     .when(self.show_explorer, |d| d.child(self.explorer(cx)))
-                    .child(center)
-                    .when(self.show_files, |d| d.child(self.files(cx))),
+                    .child(center),
             )
             .child(self.status_bar(cx))
             .children(overlay)
