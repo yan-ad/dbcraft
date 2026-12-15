@@ -3,7 +3,7 @@
 use crate::{
     theme::*,
     ui::*,
-    workspace::{Act, DsForm, Menu, MenuItem, Modal, SearchState, Workspace},
+    workspace::{Act, DsForm, Menu, MenuItem, Modal, SchemaPicker, SearchState, Workspace},
 };
 use dbcraft::db::{self, DataSource, Kind, ObjectKind, Ssl};
 use gpui_kit::{
@@ -578,7 +578,29 @@ impl Workspace {
                     ),
                 );
             }
-            right = right.child(row("SSL:", ssl.into_any_element())).child(hint_row(match form.kind {
+            right = right.child(row("SSL:", ssl.into_any_element()));
+            if let Some(id) = form.editing {
+                right = right.child(row(
+                    "Schemas:",
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .child(
+                            dialog_button("ds-schemas", "Choose Schemas…", false)
+                                .on_click(Self::on_act(cx, Act::PickSchemas(id))),
+                        )
+                        .child(div().text_xs().text_color(rgb(FAINT)).child(
+                            if form.schemas.is_empty() {
+                                "Default only".to_owned()
+                            } else {
+                                format!("{} selected", form.schemas.len())
+                            },
+                        ))
+                        .into_any_element(),
+                ));
+            }
+            right = right.child(hint_row(match form.kind {
                 Kind::Postgres => "Supports PostgreSQL 9.4 and newer (SCRAM-SHA-256, md5 and trust). Leave Database empty to use the user name.",
                 Kind::MySql | Kind::MariaDb => "Supports MySQL 5.5 – 9.x and MariaDB 10.x – 11.x. Leave Database empty to browse every database.",
                 Kind::Mongo => "Supports MongoDB 4.0 and newer. Authenticates against the admin database. A URL (mongodb:// or mongodb+srv://) overrides host and port.",
@@ -649,6 +671,179 @@ impl Workspace {
                     ))
                     .child(dialog_button("ds-ok", "OK", true).on_click(
                         cx.listener(|this, _, window, cx| this.apply_ds_form(true, window, cx)),
+                    )),
+            )
+            .into_any_element()
+    }
+
+    // ---- schema chooser -------------------------------------------------------------
+
+    pub fn open_schema_picker(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(source) = self.source(id) else {
+            return;
+        };
+        let cfg = source.cfg.clone();
+        // Without an explicit choice the source shows its default schema(s).
+        let mut selected: std::collections::HashSet<String> = cfg.schemas.iter().cloned().collect();
+        if selected.is_empty() {
+            selected.extend(source.schema.iter().map(|t| t.schema.clone()));
+            if !cfg.database.is_empty() && cfg.kind != Kind::Redis {
+                selected.insert(cfg.database.clone());
+            }
+        }
+        let conn = source.conn.clone();
+        self.modal = Some(Modal::Schemas(SchemaPicker {
+            source: id,
+            all: None,
+            error: None,
+            selected,
+        }));
+        cx.notify();
+        let Some(conn) = conn else {
+            if let Some(Modal::Schemas(picker)) = &mut self.modal {
+                picker.error = Some("Connect the data source first.".into());
+            }
+            return;
+        };
+        let task = cx.background_executor().spawn(async move {
+            let mut guard = conn.lock().unwrap_or_else(|e| e.into_inner());
+            db::list_schemas(&mut guard)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(Modal::Schemas(picker)) = &mut this.modal
+                    && picker.source == id
+                {
+                    match result {
+                        Ok(list) => picker.all = Some(list),
+                        Err(error) => picker.error = Some(error),
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn apply_schema_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Modal::Schemas(picker)) = &self.modal else {
+            return;
+        };
+        let (id, all) = (picker.source, picker.all.clone().unwrap_or_default());
+        let chosen: Vec<String> = all
+            .iter()
+            .filter(|s| picker.selected.contains(*s))
+            .cloned()
+            .collect();
+        self.close_overlay(window, cx);
+        if let Some(source) = self.sources.iter_mut().find(|s| s.cfg.id == id) {
+            source.cfg.schemas = chosen;
+        }
+        self.save_sources(cx);
+        self.refresh_source(id, cx);
+        if let Some(source) = self.source(id) {
+            let _ = source;
+            self.expanded.insert(format!("ds:{id}"));
+        }
+    }
+
+    fn schema_dialog(&self, picker: &SchemaPicker, cx: &mut Context<Self>) -> AnyElement {
+        let kind = self.source_kind(picker.source);
+        let mut list = div()
+            .id("schema-list")
+            .flex()
+            .flex_col()
+            .max_h(px(360.))
+            .overflow_y_scroll()
+            .px_2()
+            .py_1();
+        match (&picker.all, &picker.error) {
+            (_, Some(error)) => {
+                list = list.child(div().p_3().text_color(rgb(ERROR)).child(error.clone()));
+            }
+            (None, None) => {
+                list = list.child(div().p_3().text_color(rgb(MUTED)).child("Loading…"));
+            }
+            (Some(all), None) => {
+                let everything = !all.is_empty() && all.iter().all(|s| picker.selected.contains(s));
+                list = list.child(
+                    div().h(px(28.)).px_2().flex().items_center().gap_2().child(
+                        Checkbox::new("schema-all")
+                            .label("All schemas")
+                            .checked(everything)
+                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                if let Some(Modal::Schemas(p)) = &mut this.modal {
+                                    p.selected = if *checked {
+                                        p.all.clone().unwrap_or_default().into_iter().collect()
+                                    } else {
+                                        Default::default()
+                                    };
+                                }
+                                cx.notify();
+                            })),
+                    ),
+                );
+                for (index, name) in all.iter().enumerate() {
+                    let checked = picker.selected.contains(name);
+                    let toggle = name.clone();
+                    list = list.child(
+                        div().h(px(26.)).px_2().flex().items_center().gap_2().child(
+                            Checkbox::new(("schema", index))
+                                .label(name.clone())
+                                .checked(checked)
+                                .on_click(cx.listener(move |this, on: &bool, _, cx| {
+                                    if let Some(Modal::Schemas(p)) = &mut this.modal {
+                                        if *on {
+                                            p.selected.insert(toggle.clone());
+                                        } else {
+                                            p.selected.remove(&toggle);
+                                        }
+                                    }
+                                    cx.notify();
+                                })),
+                        ),
+                    );
+                }
+            }
+        }
+        div()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .h(px(40.))
+                    .px_4()
+                    .flex()
+                    .items_center()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .border_b_1()
+                    .border_color(rgb(POPUP_BORDER))
+                    .child(format!(
+                        "Choose {}s to show",
+                        match kind {
+                            Kind::Postgres => "schema",
+                            Kind::Sqlite => "schema",
+                            _ => "database",
+                        }
+                    )),
+            )
+            .child(list)
+            .child(
+                div()
+                    .h(px(52.))
+                    .px_4()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap_2()
+                    .border_t_1()
+                    .border_color(rgb(POPUP_BORDER))
+                    .child(dialog_button("schema-cancel", "Cancel", false).on_click(
+                        cx.listener(|this, _, window, cx| this.close_overlay(window, cx)),
+                    ))
+                    .child(dialog_button("schema-ok", "OK", true).on_click(
+                        cx.listener(|this, _, window, cx| this.apply_schema_picker(window, cx)),
                     )),
             )
             .into_any_element()
@@ -1449,6 +1644,10 @@ impl Workspace {
             } => {
                 let content = self.confirm_dialog(message, confirm_label, act, cx);
                 self.modal_frame(440., false, content, cx)
+            }
+            Modal::Schemas(picker) => {
+                let content = self.schema_dialog(picker, cx);
+                self.modal_frame(420., false, content, cx)
             }
             Modal::Rename { old, input, .. } => {
                 let content = self.rename_dialog(old, input, cx);

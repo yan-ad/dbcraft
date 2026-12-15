@@ -56,6 +56,7 @@ pub enum Act {
     ExpandAll,
     CollapseAll,
     RenameObject(u64, String),
+    PickSchemas(u64),
     DropObject(u64, String),
     ConfirmDrop(u64, String),
     CopyDdl(u64, String),
@@ -180,6 +181,14 @@ pub struct DsForm {
     pub test: Option<Result<String, String>>,
 }
 
+pub struct SchemaPicker {
+    pub source: u64,
+    /// `None` while the list is loading.
+    pub all: Option<Vec<String>>,
+    pub error: Option<String>,
+    pub selected: HashSet<String>,
+}
+
 pub struct SearchState {
     pub input: Entity<InputState>,
     pub selected: usize,
@@ -197,6 +206,7 @@ pub enum Modal {
         confirm_label: &'static str,
         act: Act,
     },
+    Schemas(SchemaPicker),
     Rename {
         source: u64,
         old: String,
@@ -999,6 +1009,15 @@ impl Workspace {
             keys.push(format!("ds:{id}"));
             for table in &source.schema {
                 keys.extend(schema_keys(id, &table.schema));
+                if source.cfg.kind == Kind::Redis {
+                    for (at, _) in table.label.match_indices(':') {
+                        keys.push(format!(
+                            "ds:{id}/s:{}/k:{}",
+                            table.schema,
+                            &table.label[..=at]
+                        ));
+                    }
+                }
                 let key = format!("t:{id}:{}", table.name);
                 keys.extend(
                     ["columns", "keys", "indexes", "fks"].map(|folder| format!("{key}/{folder}")),
@@ -1187,6 +1206,15 @@ impl Workspace {
             MenuItem::new("Refresh", Act::RefreshSource(id))
                 .key("⌘R")
                 .icon(IconName::RefreshCw),
+            MenuItem::new(
+                if self.source_kind(id) == Kind::Sqlite {
+                    "Schemas"
+                } else {
+                    "Choose Schemas…"
+                },
+                Act::PickSchemas(id),
+            )
+            .icon(IconName::Layers),
             if inactive {
                 MenuItem::new("Activate", Act::ToggleActive(id)).icon(IconName::Plug)
             } else {
@@ -1479,6 +1507,7 @@ impl Workspace {
                     cx.write_to_clipboard(ClipboardItem::new_string(ddl));
                 }
             }
+            Act::PickSchemas(id) => self.open_schema_picker(id, cx),
             Act::RenameObject(source, name) => self.open_rename(source, name, window, cx),
             Act::DropObject(source, name) => {
                 let kind = self.object_kind_word(source, &name);
@@ -2053,10 +2082,66 @@ impl Workspace {
                 if !open(&folder_key) {
                     continue;
                 }
+                if kind == Kind::Redis {
+                    tree = self.key_tree(id, &schema, &items, "", 3, tree, cx);
+                }
                 for table in items {
-                    tree = self.table_rows(id, table, tree, cx);
+                    tree = if kind == Kind::Redis {
+                        tree
+                    } else {
+                        self.table_rows(id, table, 3, None, tree, cx)
+                    };
                 }
             }
+        }
+        tree
+    }
+
+    /// Redis keys grouped into folders by their `:`-separated prefixes.
+    #[allow(clippy::too_many_arguments)]
+    fn key_tree(
+        &self,
+        id: u64,
+        schema: &str,
+        items: &[&TableInfo],
+        prefix: &str,
+        depth: usize,
+        mut tree: Stateful<Div>,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let mut folders: Vec<(String, Vec<&TableInfo>)> = Vec::new();
+        let mut leaves: Vec<(&TableInfo, String)> = Vec::new();
+        for table in items {
+            let rest = &table.label[prefix.len()..];
+            match rest.split_once(':') {
+                Some((head, _)) if !head.is_empty() => {
+                    match folders.iter_mut().find(|(name, _)| name == head) {
+                        Some((_, group)) => group.push(table),
+                        None => folders.push((head.to_owned(), vec![table])),
+                    }
+                }
+                _ => leaves.push((table, rest.to_owned())),
+            }
+        }
+        for (name, group) in folders {
+            let path = format!("{prefix}{name}:");
+            let key = format!("ds:{id}/s:{schema}/k:{path}");
+            tree = self.folder_row(
+                tree,
+                key.clone(),
+                depth,
+                name,
+                Some(group.len()),
+                (IconName::Folder, DB_ICON),
+                (id, None),
+                cx,
+            );
+            if self.expanded.contains(&key) {
+                tree = self.key_tree(id, schema, &group, &path, depth + 1, tree, cx);
+            }
+        }
+        for (table, shown) in leaves {
+            tree = self.table_rows(id, table, depth, Some(shown), tree, cx);
         }
         tree
     }
@@ -2065,6 +2150,8 @@ impl Workspace {
         &self,
         id: u64,
         table: &TableInfo,
+        base: usize,
+        shown: Option<String>,
         mut tree: Stateful<Div>,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
@@ -2078,10 +2165,10 @@ impl Workspace {
         let (click_name, menu_name) = (name.clone(), name.clone());
         let mut row = tree_row(
             SharedString::from(key.clone()),
-            3,
+            base,
             Some(self.expanded.contains(&key)),
             icon(glyph, 14., TABLE_ICON),
-            table.label.clone(),
+            shown.unwrap_or_else(|| table.label.clone()),
             self.selected_node.as_deref() == Some(key.as_str()),
         );
         if !table.note.is_empty() {
@@ -2126,7 +2213,7 @@ impl Workspace {
                     cx: &mut Context<Self>| {
             let mut row = tree_row(
                 SharedString::from(leaf_key.clone()),
-                5,
+                base + 2,
                 None,
                 glyph,
                 label,
@@ -2146,7 +2233,7 @@ impl Workspace {
         tree = self.folder_row(
             tree,
             format!("{key}/columns"),
-            4,
+            base + 1,
             "columns",
             Some(table.columns.len()),
             (IconName::Folder, DB_ICON),
@@ -2188,7 +2275,7 @@ impl Workspace {
             tree = self.folder_row(
                 tree,
                 format!("{key}/keys"),
-                4,
+                base + 1,
                 "keys",
                 Some(table.keys.len()),
                 (IconName::Folder, DB_ICON),
@@ -2215,7 +2302,7 @@ impl Workspace {
             tree = self.folder_row(
                 tree,
                 format!("{key}/indexes"),
-                4,
+                base + 1,
                 "indexes",
                 Some(table.indexes.len()),
                 (IconName::Folder, DB_ICON),
@@ -2245,7 +2332,7 @@ impl Workspace {
             tree = self.folder_row(
                 tree,
                 format!("{key}/fks"),
-                4,
+                base + 1,
                 "foreign keys",
                 Some(table.foreign_keys.len()),
                 (IconName::Folder, DB_ICON),
@@ -2686,7 +2773,7 @@ impl Workspace {
                         .child(if line.ok {
                             line.message.clone()
                         } else {
-                            format!("[SQLITE_ERROR] {}", line.message)
+                            format!("[ERROR] {}", line.message)
                         }),
                 );
         }
