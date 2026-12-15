@@ -1165,29 +1165,23 @@ impl Workspace {
                 cx.listener(|this, _, window, cx| this.close_overlay(window, cx)),
             )
             .child(self.menu_panel(&menu.items, x, y, width, true, cx));
-        if let Some(index) = menu.open_sub {
-            if let Some(parent) = menu.items.get(index).filter(|i| !i.children.is_empty()) {
-                let offset: f32 = menu.items[..index]
-                    .iter()
-                    .map(|i| if i.separator { 9. } else { 26. })
-                    .sum();
-                let sub_width = 260.;
-                let sub_x = if x + width + sub_width + 8. > vw {
-                    x - sub_width + 4.
-                } else {
-                    x + width - 4.
-                };
-                let sub_height = Self::menu_height(&parent.children);
-                let sub_y = (y + 4. + offset - 4.).min(vh - sub_height - 8.).max(8.);
-                layer = layer.child(self.menu_panel(
-                    &parent.children,
-                    sub_x,
-                    sub_y,
-                    sub_width,
-                    false,
-                    cx,
-                ));
-            }
+        if let Some(index) = menu.open_sub
+            && let Some(parent) = menu.items.get(index).filter(|i| !i.children.is_empty())
+        {
+            let offset: f32 = menu.items[..index]
+                .iter()
+                .map(|i| if i.separator { 9. } else { 26. })
+                .sum();
+            let sub_width = 260.;
+            let sub_x = if x + width + sub_width + 8. > vw {
+                x - sub_width + 4.
+            } else {
+                x + width - 4.
+            };
+            let sub_height = Self::menu_height(&parent.children);
+            let sub_y = (y + 4. + offset - 4.).min(vh - sub_height - 8.).max(8.);
+            layer =
+                layer.child(self.menu_panel(&parent.children, sub_x, sub_y, sub_width, false, cx));
         }
         layer.into_any_element()
     }

@@ -257,11 +257,10 @@ fn read_schema(connection: &Connection) -> rusqlite::Result<Vec<TableInfo>> {
             let rowid_alias = pk.len() == 1
                 && pk[0].ty == "integer"
                 && !ddl.as_deref().is_some_and(|sql| sql.to_uppercase().contains("WITHOUT ROWID"));
-            if rowid_alias {
-                if let Some(column) = columns.iter_mut().find(|c| c.primary_key) {
+            if rowid_alias
+                && let Some(column) = columns.iter_mut().find(|c| c.primary_key) {
                     column.auto_increment = true;
                 }
-            }
 
             let mut primary: Vec<(i64, String)> = {
                 let mut stmt = connection.prepare("SELECT pk, name FROM pragma_table_info(?1) WHERE pk > 0")?;
