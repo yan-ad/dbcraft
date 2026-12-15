@@ -24,6 +24,7 @@ pub const FAINT: u32 = 0x6f737a;
 pub const ACCENT: u32 = 0x3574f0;
 pub const RUN: u32 = 0x5fb865;
 pub const ERROR: u32 = 0xf75464;
+pub const DIM: u32 = 0x00000099;
 pub const PROJECT: u32 = 0xe06c4b;
 
 // Icon tints in the database tree.
@@ -98,4 +99,8 @@ pub fn apply(cx: &mut App) {
         }
         Err(error) => eprintln!("dbcraft: editor colors not applied: {error}"),
     }
+}
+
+pub fn set_editor_font_size(size: f32, cx: &mut App) {
+    Theme::global_mut(cx).mono_font_size = px(size);
 }

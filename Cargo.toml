@@ -9,6 +9,8 @@ description = "Native Rust database workbench powered by GPUI"
 gpui-kit = { version = "=1.0.0", features = ["tree-sitter-sql"] }
 rusqlite = { version = "0.38", features = ["bundled", "hooks"] }
 serde_json = "1"
+fallible-iterator = "0.3"
+serde = { version = "1", features = ["derive"] }
 
 [profile.dev]
 debug = 1

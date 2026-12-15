@@ -1,4 +1,6 @@
+mod dialogs;
 mod theme;
+mod ui;
 mod workspace;
 
 use gpui_kit::{component::TitleBar, *};
@@ -8,7 +10,7 @@ use workspace::Workspace;
 // Icons beyond gpui-kit's default component bundle.
 gpui_kit::assets::icon_assets!(
     ExtraIcons,
-    [Database, Table2, Columns3, KeyRound, Layers, GitBranch, FileCode, Hash, X, ListTree, CodeXml, Plug, Keyboard, Minus, Moon, Globe, BookOpen]
+    [Database, Table2, Columns3, KeyRound, Layers, GitBranch, FileCode, Hash, X, ListTree, CodeXml, Plug, Keyboard, Minus, Moon, Globe, BookOpen, Download, Trash]
 );
 
 struct AppAssets;
@@ -54,6 +56,9 @@ fn main() {
             KeyBinding::new(key!("w"), workspace::CloseTab, None),
             KeyBinding::new(key!("1"), workspace::ToggleExplorer, None),
             KeyBinding::new(key!("q"), workspace::Quit, None),
+            KeyBinding::new(key!("shift-a"), workspace::SearchEverywhere, None),
+            KeyBinding::new(key!(","), workspace::OpenSettings, None),
+            KeyBinding::new("escape", workspace::Cancel, None),
         ]);
         cx.on_action(|_: &workspace::Quit, cx| cx.quit());
         let base = TitleBar::window_options();

@@ -1,74 +1,270 @@
-use crate::theme::*;
-use dbcraft::db::{self, QueryResult, TableInfo};
+use crate::{theme::*, ui::*};
+use dbcraft::{
+    db::{self, DataSource, ObjectKind, Outcome, QueryResult, TableInfo},
+    store::{self, Settings},
+};
 use gpui_kit::{
     assets::IconName,
-    component::{
-        Icon,
-        input::{Editor, EditorState},
-        tooltip::Tooltip,
-    },
+    component::input::{Editor, EditorState, InputState},
+    component::tooltip::Tooltip,
     prelude::*,
     *,
 };
-use std::collections::HashSet;
+use rusqlite::Connection;
+use std::{
+    cmp::Ordering,
+    collections::HashSet,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
-actions!(dbcraft, [RunQuery, NewConsole, CloseTab, ToggleExplorer, Quit]);
+actions!(
+    dbcraft,
+    [RunQuery, NewConsole, CloseTab, ToggleExplorer, SearchEverywhere, OpenSettings, Cancel, Quit]
+);
 
 const TITLE_BAR_HEIGHT: f32 = 40.;
-const DEMO: &str = "demo";
-const MAIN: &str = "demo/main";
-const TABLES: &str = "demo/main/tables";
+pub const HELP_URL: &str = "https://www.sqlite.org/lang.html";
+
+// ---- model ------------------------------------------------------------------
+
+#[derive(Clone)]
+pub enum Act {
+    NewDataSource,
+    EditDataSource(u64),
+    RemoveDataSource(u64),
+    ConfirmRemove(u64),
+    RefreshSource(u64),
+    RefreshAll,
+    RevealSource(u64),
+    NewConsole(Option<u64>),
+    OpenTable(u64, String),
+    OpenDdl(u64, String),
+    CopyText(String),
+    CopyCell(usize, usize),
+    CopyRow(usize, bool),
+    GotoTab(usize),
+    CloseTab(usize),
+    CloseOthers(usize),
+    CloseAll,
+    OpenSettings,
+    OpenKeymap,
+    OpenSearch,
+    OpenNotifications,
+    ToggleExplorer,
+    ToggleResults,
+    ToggleFiles,
+    ResetLayout,
+    ToggleColumnTypes,
+    ToggleSystemTables,
+    SetTabSource(u64),
+    SetTxManual(bool),
+    Commit,
+    Rollback,
+    ExportCsv,
+    CopyCsv,
+    GitInit,
+    GitCommit,
+    RevealProject,
+    OpenHelp,
+    ClearNotes,
+    Quit,
+}
+
+#[derive(Clone)]
+pub struct MenuItem {
+    pub label: SharedString,
+    pub act: Option<Act>,
+    pub shortcut: &'static str,
+    pub checked: Option<bool>,
+    pub icon: Option<IconName>,
+    pub separator: bool,
+}
+
+impl MenuItem {
+    pub fn new(label: impl Into<SharedString>, act: Act) -> Self {
+        Self { label: label.into(), act: Some(act), shortcut: "", checked: None, icon: None, separator: false }
+    }
+    pub fn header(label: impl Into<SharedString>) -> Self {
+        Self { label: label.into(), act: None, shortcut: "", checked: None, icon: None, separator: false }
+    }
+    pub fn sep() -> Self {
+        Self { separator: true, ..Self::header("") }
+    }
+    pub fn checked(mut self, value: bool) -> Self {
+        self.checked = Some(value);
+        self
+    }
+    pub fn key(mut self, shortcut: &'static str) -> Self {
+        self.shortcut = shortcut;
+        self
+    }
+    pub fn icon(mut self, icon: IconName) -> Self {
+        self.icon = Some(icon);
+        self
+    }
+}
+
+pub struct Menu {
+    pub pos: Point<Pixels>,
+    pub items: Vec<MenuItem>,
+}
+
+pub struct DsForm {
+    pub editing: Option<u64>,
+    pub name: Entity<InputState>,
+    pub path: Entity<InputState>,
+    pub read_only: bool,
+    pub testing: bool,
+    pub test: Option<Result<String, String>>,
+}
+
+pub struct SearchState {
+    pub input: Entity<InputState>,
+    pub selected: usize,
+}
+
+pub enum Modal {
+    DataSource(DsForm),
+    Search(SearchState),
+    Settings,
+    Keymap,
+    Notifications,
+    Confirm { message: String, confirm_label: &'static str, act: Act },
+}
+
+pub struct Note {
+    pub text: String,
+    pub error: bool,
+}
 
 #[derive(Clone, Copy, PartialEq)]
-enum TabKind {
+pub enum TabKind {
     Console,
     Table,
     Ddl,
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum ResultView {
+pub enum ResultView {
     Output,
     Grid,
 }
 
-struct LogLine {
-    ok: bool,
-    sql: String,
-    message: String,
+pub struct LogLine {
+    pub ok: bool,
+    pub sql: String,
+    pub message: String,
 }
 
-struct QueryTab {
-    id: usize,
-    title: String,
-    kind: TabKind,
-    editor: Entity<EditorState>,
-    result: Option<QueryResult>,
-    log: Vec<LogLine>,
-    view: ResultView,
-    selected_row: Option<usize>,
-    running: bool,
+pub struct QueryTab {
+    pub id: usize,
+    pub title: String,
+    pub kind: TabKind,
+    pub source: u64,
+    pub editor: Entity<EditorState>,
+    pub result: Option<QueryResult>,
+    pub log: Vec<LogLine>,
+    pub view: ResultView,
+    pub selected_row: Option<usize>,
+    pub sort: Option<(usize, bool)>,
+    pub running: bool,
+    pub run_when_ready: bool,
+    pub manual_tx: bool,
+    pub in_tx: bool,
+}
+
+impl QueryTab {
+    pub fn file_name(&self) -> String {
+        match self.kind {
+            TabKind::Console => format!("{}.sql", self.title),
+            _ => self.title.clone(),
+        }
+    }
+
+    /// Row indexes in display order (applies the header sort).
+    pub fn order(&self) -> Vec<usize> {
+        let Some(result) = &self.result else { return Vec::new() };
+        let mut order: Vec<usize> = (0..result.rows.len()).collect();
+        if let Some((column, ascending)) = self.sort {
+            order.sort_by(|&a, &b| {
+                let (x, y) = (&result.rows[a][column], &result.rows[b][column]);
+                let ordering = match (x == "NULL", y == "NULL") {
+                    (true, true) => Ordering::Equal,
+                    (true, false) => return Ordering::Greater,
+                    (false, true) => return Ordering::Less,
+                    _ => match (x.parse::<f64>(), y.parse::<f64>()) {
+                        (Ok(x), Ok(y)) => x.partial_cmp(&y).unwrap_or(Ordering::Equal),
+                        _ => x.to_lowercase().cmp(&y.to_lowercase()),
+                    },
+                };
+                if ascending { ordering } else { ordering.reverse() }
+            });
+        }
+        order
+    }
+}
+
+pub enum Load {
+    Loading,
+    Ready,
+    Failed(String),
+}
+
+pub struct Source {
+    pub cfg: DataSource,
+    pub conn: Option<Arc<Mutex<Connection>>>,
+    pub schema: Vec<TableInfo>,
+    pub load: Load,
+    generation: u64,
 }
 
 pub struct Workspace {
-    tabs: Vec<QueryTab>,
-    active: usize,
+    pub tabs: Vec<QueryTab>,
+    pub active: usize,
     next_tab_id: usize,
     console_count: usize,
-    schema: Vec<TableInfo>,
-    schema_error: Option<String>,
-    expanded: HashSet<String>,
-    selected_node: Option<String>,
-    show_explorer: bool,
-    show_files: bool,
-    show_results: bool,
-    scratches_open: bool,
-    copied: bool,
-    focus: FocusHandle,
+    pub sources: Vec<Source>,
+    pub settings: Settings,
+    pub project: PathBuf,
+    pub git_branch: Option<String>,
+    pub expanded: HashSet<String>,
+    pub selected_node: Option<String>,
+    pub selected_source: Option<u64>,
+    pub selected_table: Option<(u64, String)>,
+    pub show_explorer: bool,
+    pub show_files: bool,
+    pub show_results: bool,
+    pub scratches_open: bool,
+    pub project_open: bool,
+    pub copied: bool,
+    pub menu: Option<Menu>,
+    pub modal: Option<Modal>,
+    pub notes: Vec<Note>,
+    pub unread: bool,
+    pub toast: Option<(usize, String, bool)>,
+    toast_seq: usize,
+    pub next_source_id: u64,
+    pub focus: FocusHandle,
 }
 
 impl Workspace {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let project = store::project_dir();
+        let settings = store::load_settings(&project);
+        let configs = store::load_sources(&project);
+        let _ = store::save_sources(&project, &configs);
+        let _ = store::save_settings(&project, &settings);
+        let next_source_id = configs.iter().map(|c| c.id).max().unwrap_or(0) + 1;
+        let expanded = configs
+            .iter()
+            .flat_map(|c| [format!("ds:{}", c.id), format!("ds:{}/main", c.id), format!("ds:{}/tables", c.id)])
+            .collect();
+        let sources = configs
+            .into_iter()
+            .map(|cfg| Source { cfg, conn: None, schema: Vec::new(), load: Load::Loading, generation: 0 })
+            .collect::<Vec<_>>();
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         let mut workspace = Self {
@@ -76,35 +272,108 @@ impl Workspace {
             active: 0,
             next_tab_id: 0,
             console_count: 0,
-            schema: Vec::new(),
-            schema_error: None,
-            expanded: [DEMO, MAIN, TABLES].into_iter().map(String::from).collect(),
+            git_branch: store::git::branch(&project),
+            sources,
+            settings,
+            project,
+            expanded,
             selected_node: None,
+            selected_source: None,
+            selected_table: None,
             show_explorer: true,
             show_files: true,
             show_results: true,
             scratches_open: true,
+            project_open: true,
             copied: false,
+            menu: None,
+            modal: None,
+            notes: Vec::new(),
+            unread: false,
+            toast: None,
+            toast_seq: 0,
+            next_source_id,
             focus,
         };
-        workspace.load_schema(cx);
-        workspace.new_console(Some(db::DEFAULT_SQL), window, cx);
+        set_editor_font_size(workspace.settings.font_size, cx);
+        let ids: Vec<u64> = workspace.sources.iter().map(|s| s.cfg.id).collect();
+        for id in ids {
+            workspace.connect(id, cx);
+        }
+        if let Some(demo) = workspace.sources.iter().find(|s| s.cfg.path.is_none()).map(|s| s.cfg.id) {
+            workspace.new_console(Some(demo), Some(db::DEFAULT_SQL), window, cx);
+        }
         workspace
     }
 
-    // ---- state changes -------------------------------------------------
+    // ---- data sources ---------------------------------------------------------
 
-    fn load_schema(&mut self, cx: &mut Context<Self>) {
-        let task = cx.background_executor().spawn(async { db::schema() });
+    pub fn source(&self, id: u64) -> Option<&Source> {
+        self.sources.iter().find(|s| s.cfg.id == id)
+    }
+
+    pub fn current_source(&self) -> Option<u64> {
+        self.selected_source
+            .filter(|id| self.source(*id).is_some())
+            .or_else(|| self.tabs.get(self.active).map(|t| t.source).filter(|id| self.source(*id).is_some()))
+            .or_else(|| self.sources.first().map(|s| s.cfg.id))
+    }
+
+    pub fn save_sources(&mut self, cx: &mut Context<Self>) {
+        let configs: Vec<DataSource> = self.sources.iter().map(|s| s.cfg.clone()).collect();
+        if let Err(error) = store::save_sources(&self.project, &configs) {
+            self.notify(format!("Could not save data sources: {error}"), true, cx);
+        }
+    }
+
+    pub fn save_settings(&mut self, cx: &mut Context<Self>) {
+        set_editor_font_size(self.settings.font_size, cx);
+        if let Err(error) = store::save_settings(&self.project, &self.settings) {
+            self.notify(format!("Could not save settings: {error}"), true, cx);
+        }
+        cx.notify();
+    }
+
+    /// (Re)connects a data source in the background and reads its schema.
+    pub fn connect(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(source) = self.sources.iter_mut().find(|s| s.cfg.id == id) else { return };
+        source.generation += 1;
+        source.load = Load::Loading;
+        source.conn = None;
+        source.schema.clear();
+        let (cfg, generation) = (source.cfg.clone(), source.generation);
+        let task = cx.background_executor().spawn(async move {
+            let connection = db::open(&cfg)?;
+            let schema = db::schema(&connection)?;
+            Ok::<_, String>((connection, schema))
+        });
         cx.spawn(async move |this, cx| {
-            let schema = task.await;
+            let result = task.await;
             let _ = this.update(cx, |this, cx| {
-                match schema {
-                    Ok(schema) => {
-                        this.schema = schema;
-                        this.schema_error = None;
+                let Some(source) = this.sources.iter_mut().find(|s| s.cfg.id == id) else { return };
+                if source.generation != generation {
+                    return;
+                }
+                let name = source.cfg.name.clone();
+                let mut failure = None;
+                match result {
+                    Ok((connection, schema)) => {
+                        source.conn = Some(Arc::new(Mutex::new(connection)));
+                        source.schema = schema;
+                        source.load = Load::Ready;
                     }
-                    Err(error) => this.schema_error = Some(error),
+                    Err(error) => {
+                        source.load = Load::Failed(error.clone());
+                        failure = Some(error);
+                    }
+                }
+                if let Some(error) = failure {
+                    this.notify(format!("Cannot connect to \"{name}\": {error}"), true, cx);
+                }
+                let waiting: Vec<usize> =
+                    this.tabs.iter().filter(|t| t.source == id && t.run_when_ready).map(|t| t.id).collect();
+                for tab in waiting {
+                    this.run_tab(tab, cx);
                 }
                 cx.notify();
             });
@@ -112,68 +381,169 @@ impl Workspace {
         .detach();
     }
 
-    fn push_tab(&mut self, title: String, kind: TabKind, sql: &str, window: &mut Window, cx: &mut Context<Self>) {
+    /// Re-reads the schema over the open connection, or reconnects when there is none.
+    pub fn refresh_source(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(connection) = self.source(id).and_then(|s| s.conn.clone()) else {
+            self.connect(id, cx);
+            return;
+        };
+        let task = cx.background_executor().spawn(async move {
+            let guard = connection.lock().unwrap_or_else(|e| e.into_inner());
+            db::schema(&guard)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                let mut failure = None;
+                if let Some(source) = this.sources.iter_mut().find(|s| s.cfg.id == id) {
+                    match result {
+                        Ok(schema) => source.schema = schema,
+                        Err(error) => failure = Some(error),
+                    }
+                }
+                if let Some(error) = failure {
+                    this.notify(format!("Refresh failed: {error}"), true, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn add_source(&mut self, cfg: DataSource, cx: &mut Context<Self>) {
+        let id = cfg.id;
+        self.sources.push(Source { cfg, conn: None, schema: Vec::new(), load: Load::Loading, generation: 0 });
+        for key in [format!("ds:{id}"), format!("ds:{id}/main"), format!("ds:{id}/tables")] {
+            self.expanded.insert(key);
+        }
+        self.save_sources(cx);
+        self.connect(id, cx);
+    }
+
+    pub fn remove_source(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(position) = self.sources.iter().position(|s| s.cfg.id == id) else { return };
+        let removed = self.sources.remove(position);
+        self.tabs.retain(|t| t.source != id);
+        self.active = self.active.min(self.tabs.len().saturating_sub(1));
+        if self.selected_source == Some(id) {
+            self.selected_source = None;
+            self.selected_node = None;
+        }
+        if self.selected_table.as_ref().is_some_and(|(s, _)| *s == id) {
+            self.selected_table = None;
+        }
+        self.save_sources(cx);
+        self.notify(format!("Data source \"{}\" removed", removed.cfg.name), false, cx);
+    }
+
+    // ---- notifications --------------------------------------------------------
+
+    pub fn notify(&mut self, text: impl Into<String>, error: bool, cx: &mut Context<Self>) {
+        let text = text.into();
+        self.notes.push(Note { text: text.clone(), error });
+        self.unread = true;
+        self.toast_seq += 1;
+        let seq = self.toast_seq;
+        self.toast = Some((seq, text, error));
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(5)).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.toast.as_ref().is_some_and(|t| t.0 == seq) {
+                    this.toast = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    // ---- tabs -------------------------------------------------------------------
+
+    fn push_tab(
+        &mut self,
+        title: String,
+        kind: TabKind,
+        source: u64,
+        sql: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> usize {
         let sql = sql.to_owned();
         let editor = cx.new(|cx| EditorState::new(window, cx).language("sql").default_value(sql));
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
         self.tabs.push(QueryTab {
-            id: self.next_tab_id,
+            id,
             title,
             kind,
+            source,
             editor,
             result: None,
             log: Vec::new(),
             view: ResultView::Grid,
             selected_row: None,
+            sort: None,
             running: false,
+            run_when_ready: false,
+            manual_tx: false,
+            in_tx: false,
         });
-        self.next_tab_id += 1;
         self.active = self.tabs.len() - 1;
         self.copied = false;
         cx.notify();
+        id
     }
 
-    fn new_console(&mut self, sql: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn new_console(&mut self, source: Option<u64>, sql: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(source) = source.or_else(|| self.current_source()) else {
+            self.open_ds_form(None, window, cx);
+            return;
+        };
         self.console_count += 1;
         let title = match self.console_count {
             1 => "console".to_owned(),
             n => format!("console_{}", n - 1),
         };
         let run = sql.is_some();
-        self.push_tab(title, TabKind::Console, sql.unwrap_or("SELECT 1;"), window, cx);
+        let id = self.push_tab(title, TabKind::Console, source, sql.unwrap_or(""), window, cx);
         if run {
-            self.run_query(cx);
+            self.run_tab(id, cx);
         }
     }
 
-    fn open_table(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(index) = self.tabs.iter().position(|t| t.kind == TabKind::Table && t.title == name) {
+    pub fn open_table(&mut self, source: u64, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(index) =
+            self.tabs.iter().position(|t| t.kind == TabKind::Table && t.title == name && t.source == source)
+        {
             self.activate(index, cx);
             return;
         }
-        self.push_tab(name.to_owned(), TabKind::Table, &format!("SELECT *\nFROM {name};"), window, cx);
-        self.run_query(cx);
+        let id = self.push_tab(name.to_owned(), TabKind::Table, source, &format!("SELECT *\nFROM \"{name}\";"), window, cx);
+        self.run_tab(id, cx);
     }
 
-    fn open_ddl(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open_ddl(&mut self, source: u64, name: &str, window: &mut Window, cx: &mut Context<Self>) {
         let title = format!("{name} [DDL]");
-        if let Some(index) = self.tabs.iter().position(|t| t.title == title) {
+        if let Some(index) = self.tabs.iter().position(|t| t.title == title && t.source == source) {
             self.activate(index, cx);
             return;
         }
-        let Some(ddl) = self.schema.iter().find(|t| t.name == name).map(|t| t.ddl.clone()) else { return };
-        self.push_tab(title, TabKind::Ddl, &ddl, window, cx);
+        let Some(ddl) = self.source(source).and_then(|s| s.schema.iter().find(|t| t.name == name)).map(|t| t.ddl.clone())
+        else {
+            return;
+        };
+        self.push_tab(title, TabKind::Ddl, source, &ddl, window, cx);
     }
 
-    fn activate(&mut self, index: usize, cx: &mut Context<Self>) {
+    pub fn activate(&mut self, index: usize, cx: &mut Context<Self>) {
         self.active = index;
         self.copied = false;
         cx.notify();
     }
 
-    fn close_tab(&mut self, index: usize, cx: &mut Context<Self>) {
-        if index >= self.tabs.len() {
-            return;
-        }
+    pub fn close_tab(&mut self, id: usize, cx: &mut Context<Self>) {
+        let Some(index) = self.tabs.iter().position(|t| t.id == id) else { return };
         self.tabs.remove(index);
         if self.active > index || self.active >= self.tabs.len() {
             self.active = self.active.saturating_sub(1);
@@ -182,48 +552,92 @@ impl Workspace {
         cx.notify();
     }
 
-    fn run_query(&mut self, cx: &mut Context<Self>) {
-        let Some(tab) = self.tabs.get_mut(self.active) else { return };
-        if tab.running || tab.kind == TabKind::Ddl {
+    pub fn run_active(&mut self, cx: &mut Context<Self>) {
+        if let Some(id) = self.tabs.get(self.active).map(|t| t.id) {
+            self.run_tab(id, cx);
+        }
+    }
+
+    pub fn run_tab(&mut self, id: usize, cx: &mut Context<Self>) {
+        let Some(index) = self.tabs.iter().position(|t| t.id == id) else { return };
+        let (source_id, kind, running) = (self.tabs[index].source, self.tabs[index].kind, self.tabs[index].running);
+        if running || kind == TabKind::Ddl {
             return;
         }
-        let sql = tab.editor.read(cx).value().to_string();
-        let id = tab.id;
+        let state = self.source(source_id).map(|s| (s.conn.clone(), matches!(s.load, Load::Loading)));
+        let conn = match state {
+            None => return,
+            Some((Some(conn), _)) => conn,
+            Some((None, true)) => {
+                self.tabs[index].run_when_ready = true;
+                return;
+            }
+            Some((None, false)) => {
+                self.notify("This data source is not connected. Refresh it in the Database Explorer.", true, cx);
+                return;
+            }
+        };
+        let limits = self.settings.limits();
+        let tab = &mut self.tabs[index];
+        let selection = tab.editor.read(cx).selected_value().to_string();
+        let sql = if selection.trim().is_empty() { tab.editor.read(cx).value().to_string() } else { selection };
+        let manual = tab.manual_tx;
         tab.running = true;
+        tab.run_when_ready = false;
         tab.selected_row = None;
         self.show_results = true;
         self.copied = false;
         cx.notify();
         let task = {
             let sql = sql.clone();
-            cx.background_executor().spawn(async move { db::query(&sql) })
+            cx.background_executor().spawn(async move {
+                let guard = conn.lock().unwrap_or_else(|e| e.into_inner());
+                let result = db::run(&guard, &sql, limits, manual);
+                (result, db::in_transaction(&guard))
+            })
         };
         cx.spawn(async move |this, cx| {
-            let result = task.await;
+            let (result, in_tx) = task.await;
             let _ = this.update(cx, |this, cx| {
-                let Some(tab) = this.tabs.iter_mut().find(|t| t.id == id) else { return };
-                tab.running = false;
-                let sql = sql.trim().lines().next().unwrap_or_default().to_owned();
-                match result {
-                    Ok(result) => {
-                        tab.log.push(LogLine {
-                            ok: true,
-                            sql,
-                            message: format!(
-                                "{} row{} retrieved starting from 1 in {:.0} ms{}",
-                                result.rows.len(),
-                                if result.rows.len() == 1 { "" } else { "s" },
-                                (result.elapsed.as_secs_f64() * 1000.).max(1.),
-                                if result.truncated { " (limited to 500)" } else { "" },
-                            ),
-                        });
-                        tab.result = Some(result);
-                        tab.view = ResultView::Grid;
+                let mut changed_schema = false;
+                if let Some(tab) = this.tabs.iter_mut().find(|t| t.id == id) {
+                    tab.running = false;
+                    tab.in_tx = in_tx;
+                    let first_line = sql.trim().lines().next().unwrap_or_default().to_owned();
+                    match result {
+                        Ok(Outcome::Rows(result)) => {
+                            tab.log.push(LogLine {
+                                ok: true,
+                                sql: first_line,
+                                message: format!(
+                                    "{} row{} retrieved starting from 1 in {:.0} ms{}",
+                                    result.rows.len(),
+                                    if result.rows.len() == 1 { "" } else { "s" },
+                                    (result.elapsed.as_secs_f64() * 1000.).max(1.),
+                                    if result.truncated { " (limited by the row limit in Settings)" } else { "" },
+                                ),
+                            });
+                            tab.result = Some(result);
+                            tab.sort = None;
+                            tab.view = ResultView::Grid;
+                        }
+                        Ok(Outcome::Done { message, elapsed }) => {
+                            tab.log.push(LogLine {
+                                ok: true,
+                                sql: first_line,
+                                message: format!("{message} in {:.0} ms", (elapsed.as_secs_f64() * 1000.).max(1.)),
+                            });
+                            tab.view = ResultView::Output;
+                            changed_schema = true;
+                        }
+                        Err(error) => {
+                            tab.log.push(LogLine { ok: false, sql: first_line, message: error });
+                            tab.view = ResultView::Output;
+                        }
                     }
-                    Err(error) => {
-                        tab.log.push(LogLine { ok: false, sql, message: error });
-                        tab.view = ResultView::Output;
-                    }
+                }
+                if changed_schema {
+                    this.refresh_source(source_id, cx);
                 }
                 cx.notify();
             });
@@ -231,21 +645,347 @@ impl Workspace {
         .detach();
     }
 
-    fn toggle_node(&mut self, key: &str, cx: &mut Context<Self>) {
+    pub fn finish_tx(&mut self, commit: bool, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(self.active) else { return };
+        let (id, source) = (tab.id, tab.source);
+        let Some(conn) = self.source(source).and_then(|s| s.conn.clone()) else { return };
+        let task = cx.background_executor().spawn(async move {
+            let guard = conn.lock().unwrap_or_else(|e| e.into_inner());
+            let result = db::finish_transaction(&guard, commit);
+            (result, db::in_transaction(&guard))
+        });
+        cx.spawn(async move |this, cx| {
+            let (result, in_tx) = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(tab) = this.tabs.iter_mut().find(|t| t.id == id) {
+                    tab.in_tx = in_tx;
+                }
+                match result {
+                    Ok(()) => this.notify(if commit { "Transaction committed" } else { "Transaction rolled back" }, false, cx),
+                    Err(error) => this.notify(format!("Transaction failed: {error}"), true, cx),
+                }
+                this.refresh_source(source, cx);
+            });
+        })
+        .detach();
+    }
+
+    // ---- selection --------------------------------------------------------------
+
+    pub fn select(&mut self, key: String, source: u64, table: Option<String>) {
+        self.selected_node = Some(key);
+        self.selected_source = Some(source);
+        self.selected_table = table.map(|t| (source, t));
+    }
+
+    pub fn toggle(&mut self, key: &str) {
         if !self.expanded.remove(key) {
             self.expanded.insert(key.to_owned());
         }
-        self.selected_node = Some(key.to_owned());
+    }
+
+    // ---- menus ------------------------------------------------------------------
+
+    pub fn open_menu(&mut self, pos: Point<Pixels>, items: Vec<MenuItem>, cx: &mut Context<Self>) {
+        self.menu = Some(Menu { pos, items });
         cx.notify();
     }
 
-    fn selected_table(&self) -> Option<String> {
-        let node = self.selected_node.as_deref()?;
-        let name = node.strip_prefix("table:")?;
-        Some(name.split('/').next().unwrap_or(name).to_owned())
+    /// Click handler that opens the menu returned by `build` just below the pointer.
+    pub fn menu_on_click(
+        cx: &mut Context<Self>,
+        build: impl Fn(&Self) -> Vec<MenuItem> + 'static,
+    ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+        cx.listener(move |this, event: &ClickEvent, _, cx| {
+            let items = build(this);
+            let position = event.position();
+            this.open_menu(point(position.x - px(8.), position.y + px(12.)), items, cx);
+        })
     }
 
-    // ---- title bar ------------------------------------------------------
+    pub fn on_act(cx: &mut Context<Self>, act: Act) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+        cx.listener(move |this, _, window, cx| this.do_act(act.clone(), window, cx))
+    }
+
+    pub fn project_menu(&self) -> Vec<MenuItem> {
+        vec![
+            MenuItem::header("Project: default").icon(IconName::Folder),
+            MenuItem::sep(),
+            MenuItem::new("Reveal Project in Finder", Act::RevealProject).icon(IconName::FolderOpen),
+            MenuItem::new("Settings…", Act::OpenSettings).key("⌘,").icon(IconName::Settings),
+            MenuItem::sep(),
+            MenuItem::new("Quit DBCraft", Act::Quit).key("⌘Q"),
+        ]
+    }
+
+    pub fn vcs_menu(&self) -> Vec<MenuItem> {
+        let mut items = match &self.git_branch {
+            Some(branch) => vec![
+                MenuItem::header(format!("Git branch: {branch}")).icon(IconName::GitBranch),
+                MenuItem::sep(),
+                MenuItem::new("Commit All Changes", Act::GitCommit).icon(IconName::Check),
+            ],
+            None => vec![
+                MenuItem::header("Project is not under version control"),
+                MenuItem::sep(),
+                MenuItem::new("Create Git Repository", Act::GitInit).icon(IconName::GitBranch),
+            ],
+        };
+        items.push(MenuItem::new("Reveal Project in Finder", Act::RevealProject).icon(IconName::FolderOpen));
+        items
+    }
+
+    pub fn more_menu(&self) -> Vec<MenuItem> {
+        vec![
+            MenuItem::new("Search Everywhere", Act::OpenSearch).key("⇧⌘A").icon(IconName::Search),
+            MenuItem::new("New Data Source…", Act::NewDataSource).icon(IconName::Database),
+            MenuItem::new("Settings…", Act::OpenSettings).key("⌘,").icon(IconName::Settings),
+            MenuItem::new("Keyboard Shortcuts", Act::OpenKeymap),
+            MenuItem::sep(),
+            MenuItem::new("Reset Layout", Act::ResetLayout),
+            MenuItem::new("Online Help", Act::OpenHelp).icon(IconName::BookOpen),
+        ]
+    }
+
+    pub fn add_menu(&self) -> Vec<MenuItem> {
+        vec![
+            MenuItem::new("Data Source…", Act::NewDataSource).icon(IconName::Database),
+            MenuItem::new("Query Console", Act::NewConsole(None)).key("⌘T").icon(IconName::SquareTerminal),
+        ]
+    }
+
+    pub fn view_menu(&self) -> Vec<MenuItem> {
+        vec![
+            MenuItem::new("Show Column Types", Act::ToggleColumnTypes).checked(self.settings.show_column_types),
+            MenuItem::new("Show System Tables", Act::ToggleSystemTables).checked(self.settings.show_system_tables),
+        ]
+    }
+
+    pub fn source_menu(&self, id: u64) -> Vec<MenuItem> {
+        vec![
+            MenuItem::new("New Query Console", Act::NewConsole(Some(id))).key("⌘T").icon(IconName::SquareTerminal),
+            MenuItem::new("Properties…", Act::EditDataSource(id)).icon(IconName::Settings),
+            MenuItem::sep(),
+            MenuItem::new("Refresh", Act::RefreshSource(id)).icon(IconName::RefreshCw),
+            MenuItem::sep(),
+            MenuItem::new("Remove Data Source…", Act::RemoveDataSource(id)).icon(IconName::Trash),
+        ]
+    }
+
+    pub fn table_menu(&self, source: u64, table: &str) -> Vec<MenuItem> {
+        vec![
+            MenuItem::new("Open Table Data", Act::OpenTable(source, table.into())).icon(IconName::Table2),
+            MenuItem::new("Open DDL", Act::OpenDdl(source, table.into())).icon(IconName::CodeXml),
+            MenuItem::new("New Query Console", Act::NewConsole(Some(source))).icon(IconName::SquareTerminal),
+            MenuItem::sep(),
+            MenuItem::new("Copy Name", Act::CopyText(table.into())).icon(IconName::Copy),
+        ]
+    }
+
+    pub fn source_picker_menu(&self) -> Vec<MenuItem> {
+        let current = self.tabs.get(self.active).map(|t| t.source);
+        let mut items: Vec<MenuItem> = self
+            .sources
+            .iter()
+            .map(|s| {
+                MenuItem::new(s.cfg.name.clone(), Act::SetTabSource(s.cfg.id))
+                    .checked(current == Some(s.cfg.id))
+                    .icon(IconName::Database)
+            })
+            .collect();
+        items.push(MenuItem::sep());
+        items.push(MenuItem::new("New Data Source…", Act::NewDataSource));
+        items
+    }
+
+    pub fn tx_menu(&self) -> Vec<MenuItem> {
+        let manual = self.tabs.get(self.active).is_some_and(|t| t.manual_tx);
+        vec![
+            MenuItem::new("Auto (commit after each statement)", Act::SetTxManual(false)).checked(!manual),
+            MenuItem::new("Manual (commit or roll back yourself)", Act::SetTxManual(true)).checked(manual),
+        ]
+    }
+
+    // ---- actions ----------------------------------------------------------------
+
+    pub fn do_act(&mut self, act: Act, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu = None;
+        match act {
+            Act::NewDataSource => self.open_ds_form(None, window, cx),
+            Act::EditDataSource(id) => self.open_ds_form(Some(id), window, cx),
+            Act::RemoveDataSource(id) => {
+                if let Some(name) = self.source(id).map(|s| s.cfg.name.clone()) {
+                    self.modal = Some(Modal::Confirm {
+                        message: format!("Remove data source \"{name}\"? Its open tabs will be closed. Database files are not deleted."),
+                        confirm_label: "Remove",
+                        act: Act::ConfirmRemove(id),
+                    });
+                }
+            }
+            Act::ConfirmRemove(id) => {
+                self.close_overlay(window, cx);
+                self.remove_source(id, cx);
+            }
+            Act::RefreshSource(id) => self.refresh_source(id, cx),
+            Act::RefreshAll => {
+                let ids: Vec<u64> = self.sources.iter().map(|s| s.cfg.id).collect();
+                for id in ids {
+                    self.refresh_source(id, cx);
+                }
+            }
+            Act::RevealSource(id) => {
+                self.show_explorer = true;
+                for key in [format!("ds:{id}"), format!("ds:{id}/main"), format!("ds:{id}/tables")] {
+                    self.expanded.insert(key);
+                }
+                self.select(format!("ds:{id}"), id, None);
+            }
+            Act::NewConsole(source) => self.new_console(source, None, window, cx),
+            Act::OpenTable(source, name) => {
+                self.select(format!("t:{source}:{name}"), source, Some(name.clone()));
+                self.open_table(source, &name, window, cx);
+            }
+            Act::OpenDdl(source, name) => self.open_ddl(source, &name, window, cx),
+            Act::CopyText(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
+            Act::CopyCell(row, column) => {
+                let value = self.tabs.get(self.active).and_then(|t| t.result.as_ref()).and_then(|r| r.rows.get(row)?.get(column).cloned());
+                if let Some(value) = value {
+                    cx.write_to_clipboard(ClipboardItem::new_string(value));
+                }
+            }
+            Act::CopyRow(row, csv) => {
+                let result = self.tabs.get(self.active).and_then(|t| t.result.as_ref());
+                if let Some((result, row)) = result.and_then(|r| Some((r, r.rows.get(row)?))) {
+                    let text = if csv {
+                        db::rows_csv(&result.columns, std::iter::once(row))
+                    } else {
+                        row.join("\t")
+                    };
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                }
+            }
+            Act::GotoTab(id) => {
+                if let Some(index) = self.tabs.iter().position(|t| t.id == id) {
+                    self.activate(index, cx);
+                }
+            }
+            Act::CloseTab(id) => self.close_tab(id, cx),
+            Act::CloseOthers(id) => {
+                self.tabs.retain(|t| t.id == id);
+                self.active = 0;
+            }
+            Act::CloseAll => {
+                self.tabs.clear();
+                self.active = 0;
+            }
+            Act::OpenSettings => self.modal = Some(Modal::Settings),
+            Act::OpenKeymap => self.modal = Some(Modal::Keymap),
+            Act::OpenSearch => self.open_search(window, cx),
+            Act::OpenNotifications => {
+                self.unread = false;
+                self.modal = if matches!(self.modal, Some(Modal::Notifications)) { None } else { Some(Modal::Notifications) };
+            }
+            Act::ToggleExplorer => self.show_explorer = !self.show_explorer,
+            Act::ToggleResults => self.show_results = !self.show_results,
+            Act::ToggleFiles => self.show_files = !self.show_files,
+            Act::ResetLayout => {
+                self.show_explorer = true;
+                self.show_files = true;
+                self.show_results = true;
+            }
+            Act::ToggleColumnTypes => {
+                self.settings.show_column_types = !self.settings.show_column_types;
+                self.save_settings(cx);
+            }
+            Act::ToggleSystemTables => {
+                self.settings.show_system_tables = !self.settings.show_system_tables;
+                self.save_settings(cx);
+            }
+            Act::SetTabSource(id) => {
+                if let Some(tab) = self.tabs.get_mut(self.active) {
+                    tab.source = id;
+                    tab.in_tx = false;
+                }
+            }
+            Act::SetTxManual(manual) => {
+                if let Some(tab) = self.tabs.get_mut(self.active) {
+                    tab.manual_tx = manual;
+                }
+            }
+            Act::Commit => self.finish_tx(true, cx),
+            Act::Rollback => self.finish_tx(false, cx),
+            Act::CopyCsv => {
+                if let Some(csv) = self.tabs.get(self.active).and_then(csv_of) {
+                    cx.write_to_clipboard(ClipboardItem::new_string(csv));
+                    self.copied = true;
+                }
+            }
+            Act::ExportCsv => self.export_csv(cx),
+            Act::GitInit => self.run_git(true, cx),
+            Act::GitCommit => self.run_git(false, cx),
+            Act::RevealProject => {
+                let _ = std::fs::create_dir_all(&self.project);
+                cx.reveal_path(&self.project);
+            }
+            Act::OpenHelp => cx.open_url(HELP_URL),
+            Act::ClearNotes => {
+                self.notes.clear();
+                self.unread = false;
+            }
+            Act::Quit => cx.quit(),
+        }
+        cx.notify();
+    }
+
+    pub fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu = None;
+        self.modal = None;
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn run_git(&mut self, init: bool, cx: &mut Context<Self>) {
+        let dir = self.project.clone();
+        let _ = store::save_sources(&dir, &self.sources.iter().map(|s| s.cfg.clone()).collect::<Vec<_>>());
+        let task = cx.background_executor().spawn(async move {
+            let result = if init {
+                store::git::init(&dir).map(|_| "Git repository created in the project folder".to_owned())
+            } else {
+                store::git::commit_all(&dir, "Update DBCraft project")
+            };
+            (result, store::git::branch(&dir))
+        });
+        cx.spawn(async move |this, cx| {
+            let (result, branch) = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.git_branch = branch;
+                match result {
+                    Ok(text) => this.notify(text, false, cx),
+                    Err(error) => this.notify(format!("Git: {error}"), true, cx),
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn export_csv(&mut self, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(self.active) else { return };
+        let Some(csv) = csv_of(tab) else { return };
+        let name = format!("{}.csv", tab.title);
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+        let receiver = cx.prompt_for_new_path(&home, Some(&name));
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(path))) = receiver.await else { return };
+            let written = std::fs::write(&path, csv);
+            let _ = this.update(cx, |this, cx| match written {
+                Ok(()) => this.notify(format!("Exported to {}", path.display()), false, cx),
+                Err(error) => this.notify(format!("Export failed: {error}"), true, cx),
+            });
+        })
+        .detach();
+    }
+
+    // ---- title bar ----------------------------------------------------------------
 
     fn title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let left = div()
@@ -270,13 +1010,15 @@ impl Workspace {
                             .child("D"),
                     )
                     .child("default")
-                    .child(icon(IconName::ChevronDown, 12., MUTED)),
+                    .child(icon(IconName::ChevronDown, 12., MUTED))
+                    .on_click(Self::menu_on_click(cx, |this| this.project_menu())),
             )
             .child(
                 chip("vcs")
                     .child(icon(IconName::GitBranch, 14., MUTED))
-                    .child("Version Control")
-                    .child(icon(IconName::ChevronDown, 12., MUTED)),
+                    .child(self.git_branch.clone().unwrap_or_else(|| "Version Control".into()))
+                    .child(icon(IconName::ChevronDown, 12., MUTED))
+                    .on_click(Self::menu_on_click(cx, |this| this.vcs_menu())),
             );
 
         let center = div()
@@ -285,32 +1027,24 @@ impl Workspace {
             .gap_1()
             .child(
                 tool_button("tb-explorer", IconName::Database, "Database Explorer  ⌘1", self.show_explorer)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.show_explorer = !this.show_explorer;
-                        cx.notify();
-                    })),
+                    .on_click(Self::on_act(cx, Act::ToggleExplorer)),
             )
             .child(
-                tool_button("tb-results", IconName::Table2, "Results", self.show_results).on_click(
-                    cx.listener(|this, _, _, cx| {
-                        this.show_results = !this.show_results;
-                        cx.notify();
-                    }),
-                ),
+                tool_button("tb-results", IconName::Table2, "Results", self.show_results)
+                    .on_click(Self::on_act(cx, Act::ToggleResults)),
             )
             .child(
-                tool_button("tb-files", IconName::Folder, "Files", self.show_files).on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.show_files = !this.show_files;
-                        cx.notify();
-                    },
-                )),
+                tool_button("tb-files", IconName::Folder, "Files", self.show_files)
+                    .on_click(Self::on_act(cx, Act::ToggleFiles)),
             )
             .child(
                 tool_button("tb-console", IconName::SquareTerminal, "New Query Console  ⌘T", false)
-                    .on_click(cx.listener(|this, _, window, cx| this.new_console(None, window, cx))),
+                    .on_click(Self::on_act(cx, Act::NewConsole(None))),
             )
-            .child(tool_button("tb-more", IconName::Ellipsis, "More", false));
+            .child(
+                tool_button("tb-more", IconName::Ellipsis, "More", false)
+                    .on_click(Self::menu_on_click(cx, |this| this.more_menu())),
+            );
 
         let right = div()
             .flex_1()
@@ -323,11 +1057,17 @@ impl Workspace {
                 chip("new-console")
                     .child(icon(IconName::SquareTerminal, 14., TEXT))
                     .child("New Console")
-                    .on_click(cx.listener(|this, _, window, cx| this.new_console(None, window, cx))),
+                    .on_click(Self::on_act(cx, Act::NewConsole(None))),
             )
             .child(div().w(px(1.)).h(px(16.)).mx_1().bg(rgb(BORDER)))
-            .child(tool_button("search", IconName::Search, "Search Everywhere", false))
-            .child(tool_button("settings", IconName::Settings, "Settings", false));
+            .child(
+                tool_button("search", IconName::Search, "Search Everywhere  ⇧⌘A", false)
+                    .on_click(Self::on_act(cx, Act::OpenSearch)),
+            )
+            .child(
+                tool_button("settings", IconName::Settings, "Settings  ⌘,", false)
+                    .on_click(Self::on_act(cx, Act::OpenSettings)),
+            );
 
         div()
             .id("title-bar")
@@ -348,10 +1088,12 @@ impl Workspace {
             .child(right)
     }
 
-    // ---- database explorer ---------------------------------------------
+    // ---- database explorer ----------------------------------------------------------
 
     fn explorer(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let selected_table = self.selected_table();
+        let selected_table = self.selected_table.clone();
+        let selected_source = self.selected_source;
+        let has_table = selected_table.is_some();
         let toolbar = div()
             .h(px(34.))
             .px_2()
@@ -359,163 +1101,274 @@ impl Workspace {
             .items_center()
             .gap(px(2.))
             .child(
-                tool_button("ex-new", IconName::Plus, "New Query Console", false)
-                    .on_click(cx.listener(|this, _, window, cx| this.new_console(None, window, cx))),
+                tool_button("ex-new", IconName::Plus, "New", false)
+                    .on_click(Self::menu_on_click(cx, |this| this.add_menu())),
             )
             .child(
-                tool_button("ex-refresh", IconName::RefreshCw, "Refresh", false)
-                    .on_click(cx.listener(|this, _, _, cx| this.load_schema(cx))),
+                tool_button("ex-refresh", IconName::RefreshCw, "Refresh", false).on_click(Self::on_act(
+                    cx,
+                    selected_source.map(Act::RefreshSource).unwrap_or(Act::RefreshAll),
+                )),
             )
             .child(separator())
             .child(
                 tool_button("ex-console", IconName::SquareTerminal, "Jump to Query Console", false)
-                    .on_click(cx.listener(|this, _, window, cx| this.new_console(None, window, cx))),
+                    .on_click(Self::on_act(cx, Act::NewConsole(selected_source))),
             )
             .child({
-                let table = selected_table.clone();
+                let (source, table) = selected_table.clone().unwrap_or_default();
                 tool_button("ex-data", IconName::Table2, "Open Table Data", false)
-                    .when(table.is_none(), |b| b.opacity(0.4))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        if let Some(table) = &table {
-                            this.open_table(table, window, cx);
-                        }
-                    }))
+                    .when(!has_table, |b| b.opacity(0.4))
+                    .when(has_table, |b| b.on_click(Self::on_act(cx, Act::OpenTable(source, table))))
             })
             .child({
-                let table = selected_table.clone();
+                let (source, table) = selected_table.clone().unwrap_or_default();
                 text_button("ex-ddl", "DDL", "Open DDL")
-                    .when(table.is_none(), |b| b.opacity(0.4))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        if let Some(table) = &table {
-                            this.open_ddl(table, window, cx);
-                        }
-                    }))
+                    .when(!has_table, |b| b.opacity(0.4))
+                    .when(has_table, |b| b.on_click(Self::on_act(cx, Act::OpenDdl(source, table))))
             })
             .child(separator())
-            .child(tool_button("ex-view", IconName::Eye, "View Options", false));
+            .child(
+                tool_button("ex-view", IconName::Eye, "View Options", false)
+                    .on_click(Self::menu_on_click(cx, |this| this.view_menu())),
+            );
 
         let mut tree = div().id("db-tree").flex_1().min_h_0().overflow_y_scroll().py_1().flex().flex_col();
-        let sel = |key: &str| self.selected_node.as_deref() == Some(key);
-        let open = |key: &str| self.expanded.contains(key);
-
-        tree = tree.child(
-            tree_row("n-demo", 0, Some(open(DEMO)), icon(IconName::Database, 15., DB_ICON), "Demo", sel(DEMO))
-                .child(badge("1 of 1"))
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_node(DEMO, cx))),
-        );
-        if open(DEMO) {
+        if self.sources.is_empty() {
             tree = tree.child(
-                tree_row("n-main", 1, Some(open(MAIN)), icon(IconName::Layers, 14., MUTED), "main", sel(MAIN))
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_node(MAIN, cx))),
+                div()
+                    .p_4()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .text_color(rgb(MUTED))
+                    .child("No data sources.")
+                    .child(
+                        div()
+                            .id("empty-add")
+                            .text_color(rgb(DB_ICON))
+                            .hover(|s| s.underline())
+                            .child("Create a data source")
+                            .on_click(Self::on_act(cx, Act::NewDataSource)),
+                    ),
             );
         }
-        if open(DEMO) && open(MAIN) {
-            tree = tree.child(
-                tree_row("n-tables", 2, Some(open(TABLES)), icon(IconName::Folder, 14., FOLDER_ICON), "tables", sel(TABLES))
-                    .child(hint(self.schema.len().to_string()))
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_node(TABLES, cx))),
-            );
-            if let Some(error) = &self.schema_error {
-                tree = tree.child(div().pl(px(64.)).py_1().text_xs().text_color(rgb(ERROR)).child(error.clone()));
-            }
+        for source in &self.sources {
+            tree = self.source_rows(source, tree, cx);
         }
-        if open(DEMO) && open(MAIN) && open(TABLES) {
-            for table in &self.schema {
-                let key = format!("table:{}", table.name);
-                let name = table.name.clone();
-                tree = tree.child(
-                    tree_row(
-                        SharedString::from(format!("n-{key}")),
-                        3,
-                        Some(open(&key)),
-                        icon(IconName::Table2, 14., TABLE_ICON),
-                        table.name.clone(),
-                        sel(&key),
-                    )
-                    .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                        if event.click_count() >= 2 {
-                            this.selected_node = Some(format!("table:{name}"));
-                            this.open_table(&name, window, cx);
-                        } else {
-                            this.toggle_node(&format!("table:{name}"), cx);
-                        }
-                    })),
-                );
-                if open(&key) {
-                    for column in &table.columns {
-                        let col_key = format!("{key}/{}", column.name);
-                        let (glyph, color) = if column.primary_key {
-                            (IconName::KeyRound, KEY_ICON)
-                        } else {
-                            (IconName::Columns3, MUTED)
-                        };
-                        let ty = if column.not_null && !column.primary_key {
-                            format!("{} not null", column.ty)
-                        } else {
-                            column.ty.clone()
-                        };
-                        tree = tree.child(
-                            tree_row(
-                                SharedString::from(format!("n-{col_key}")),
-                                4,
-                                None,
-                                icon(glyph, 13., color),
-                                column.name.clone(),
-                                sel(&col_key),
-                            )
-                            .child(hint(ty))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.selected_node = Some(col_key.clone());
-                                cx.notify();
-                            })),
-                        );
-                    }
-                }
-            }
-        }
-
-        island()
-            .w(px(300.))
-            .flex_shrink_0()
-            .child(island_header("Database Explorer"))
-            .child(toolbar)
-            .child(tree)
+        island().w(px(300.)).flex_shrink_0().child(island_header("Database Explorer")).child(toolbar).child(tree)
     }
 
-    // ---- files panel ------------------------------------------------------
+    fn source_rows(&self, source: &Source, mut tree: Stateful<Div>, cx: &mut Context<Self>) -> Stateful<Div> {
+        let id = source.cfg.id;
+        let open = |key: &str| self.expanded.contains(key);
+        let selected = |key: &str| self.selected_node.as_deref() == Some(key);
+        let key = format!("ds:{id}");
+        let color = match source.load {
+            Load::Loading => FAINT,
+            Load::Ready => DB_ICON,
+            Load::Failed(_) => ERROR,
+        };
+        let mut row = tree_row(
+            SharedString::from(key.clone()),
+            0,
+            Some(open(&key)),
+            icon(IconName::Database, 15., color),
+            source.cfg.name.clone(),
+            selected(&key),
+        );
+        row = match &source.load {
+            Load::Loading => row.child(hint("connecting…")),
+            Load::Failed(_) => row.child(div().text_color(rgb(ERROR)).child("failed")),
+            Load::Ready => row.child(badge(match &source.cfg.path {
+                None => "demo".to_owned(),
+                Some(path) if path == db::MEMORY => "memory".to_owned(),
+                Some(path) => db::file_name(path),
+            })),
+        };
+        let click_key = key.clone();
+        tree = tree.child(
+            row.on_click(cx.listener(move |this, _, _, cx| {
+                this.select(click_key.clone(), id, None);
+                this.toggle(&click_key);
+                cx.notify();
+            }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    this.select(format!("ds:{id}"), id, None);
+                    let items = this.source_menu(id);
+                    this.open_menu(event.position, items, cx);
+                }),
+            ),
+        );
+        if !open(&key) {
+            return tree;
+        }
+        if let Load::Failed(error) = &source.load {
+            return tree.child(div().pl(px(40.)).pr_2().py_1().text_xs().text_color(rgb(ERROR)).child(error.clone()));
+        }
+
+        let folder = |tree: Stateful<Div>, key: String, depth: usize, label: &'static str, count: Option<usize>, cx: &mut Context<Self>| {
+            let mut row = tree_row(
+                SharedString::from(key.clone()),
+                depth,
+                Some(self.expanded.contains(&key)),
+                icon(if depth == 1 { IconName::Layers } else { IconName::Folder }, 14., MUTED),
+                label,
+                self.selected_node.as_deref() == Some(key.as_str()),
+            );
+            if let Some(count) = count {
+                row = row.child(hint(count.to_string()));
+            }
+            tree.child(row.on_click(cx.listener(move |this, _, _, cx| {
+                this.select(key.clone(), id, None);
+                this.toggle(&key);
+                cx.notify();
+            })))
+        };
+
+        let show = |t: &&TableInfo| self.settings.show_system_tables || !t.system;
+        let tables: Vec<&TableInfo> = source.schema.iter().filter(|t| t.kind == ObjectKind::Table).filter(show).collect();
+        let views: Vec<&TableInfo> = source.schema.iter().filter(|t| t.kind == ObjectKind::View).filter(show).collect();
+
+        tree = folder(tree, format!("ds:{id}/main"), 1, "main", None, cx);
+        if !open(&format!("ds:{id}/main")) {
+            return tree;
+        }
+        for (folder_key, label, items) in
+            [(format!("ds:{id}/tables"), "tables", tables), (format!("ds:{id}/views"), "views", views)]
+        {
+            if label == "views" && items.is_empty() {
+                continue;
+            }
+            tree = folder(tree, folder_key.clone(), 2, label, Some(items.len()), cx);
+            if !open(&folder_key) {
+                continue;
+            }
+            for table in items {
+                tree = self.table_rows(id, table, tree, cx);
+            }
+        }
+        tree
+    }
+
+    fn table_rows(&self, id: u64, table: &TableInfo, mut tree: Stateful<Div>, cx: &mut Context<Self>) -> Stateful<Div> {
+        let key = format!("t:{id}:{}", table.name);
+        let name = table.name.clone();
+        let glyph = if table.kind == ObjectKind::View { IconName::Eye } else { IconName::Table2 };
+        let (click_name, menu_name) = (name.clone(), name.clone());
+        tree = tree.child(
+            tree_row(
+                SharedString::from(key.clone()),
+                3,
+                Some(self.expanded.contains(&key)),
+                icon(glyph, 14., TABLE_ICON),
+                name.clone(),
+                self.selected_node.as_deref() == Some(key.as_str()),
+            )
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                let key = format!("t:{id}:{click_name}");
+                this.select(key.clone(), id, Some(click_name.clone()));
+                if event.click_count() >= 2 {
+                    this.open_table(id, &click_name, window, cx);
+                } else {
+                    this.toggle(&key);
+                }
+                cx.notify();
+            }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    this.select(format!("t:{id}:{menu_name}"), id, Some(menu_name.clone()));
+                    let items = this.table_menu(id, &menu_name);
+                    this.open_menu(event.position, items, cx);
+                }),
+            ),
+        );
+        if !self.expanded.contains(&key) {
+            return tree;
+        }
+        for column in &table.columns {
+            let column_key = format!("{key}/{}", column.name);
+            let (glyph, color) =
+                if column.primary_key { (IconName::KeyRound, KEY_ICON) } else { (IconName::Columns3, MUTED) };
+            let ty = if column.not_null && !column.primary_key { format!("{} not null", column.ty) } else { column.ty.clone() };
+            let table_name = table.name.clone();
+            let mut row = tree_row(
+                SharedString::from(column_key.clone()),
+                4,
+                None,
+                icon(glyph, 13., color),
+                column.name.clone(),
+                self.selected_node.as_deref() == Some(column_key.as_str()),
+            );
+            if self.settings.show_column_types {
+                row = row.child(hint(ty));
+            }
+            tree = tree.child(row.on_click(cx.listener(move |this, _, _, cx| {
+                this.select(column_key.clone(), id, Some(table_name.clone()));
+                cx.notify();
+            })));
+        }
+        tree
+    }
+
+    // ---- files panel ------------------------------------------------------------------
 
     fn files(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mut tree = div().id("files-tree").flex_1().min_h_0().overflow_y_scroll().py_1().flex().flex_col();
         tree = tree.child(
-            tree_row("f-root", 0, Some(true), icon(IconName::Folder, 14., FOLDER_ICON), "default", false)
-                .child(hint("~/DBCraftProjects/default".into())),
+            tree_row("f-root", 0, Some(self.project_open), icon(IconName::Folder, 14., FOLDER_ICON), "default", false)
+                .child(hint("~/DBCraftProjects/default"))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.project_open = !this.project_open;
+                    cx.notify();
+                }))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                        let items = this.project_menu();
+                        this.open_menu(event.position, items, cx);
+                    }),
+                ),
         );
-        tree = tree.child(
-            tree_row(
-                "f-scratches",
-                1,
-                Some(self.scratches_open),
-                icon(IconName::SquareTerminal, 14., DB_ICON),
-                "Scratches and Consoles",
-                false,
-            )
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.scratches_open = !this.scratches_open;
-                cx.notify();
-            })),
-        );
-        if self.scratches_open {
+        if self.project_open {
+            tree = tree.child(
+                tree_row(
+                    "f-scratches",
+                    1,
+                    Some(self.scratches_open),
+                    icon(IconName::SquareTerminal, 14., DB_ICON),
+                    "Scratches and Consoles",
+                    false,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.scratches_open = !this.scratches_open;
+                    cx.notify();
+                })),
+            );
+        }
+        if self.project_open && self.scratches_open {
             for (index, tab) in self.tabs.iter().enumerate() {
+                let id = tab.id;
                 tree = tree.child(
                     tree_row(
-                        SharedString::from(format!("f-tab-{}", tab.id)),
+                        SharedString::from(format!("f-tab-{id}")),
                         2,
                         None,
                         icon(tab_icon(tab.kind), 13., tab_icon_color(tab.kind)),
-                        file_name(tab),
+                        tab.file_name(),
                         index == self.active,
                     )
-                    .on_click(cx.listener(move |this, _, _, cx| this.activate(index, cx))),
+                    .on_click(Self::on_act(cx, Act::GotoTab(id)))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                            let items = this.tab_menu(id);
+                            this.open_menu(event.position, items, cx);
+                        }),
+                    ),
                 );
             }
         }
@@ -524,6 +1377,7 @@ impl Workspace {
             .flex_shrink_0()
             .child(
                 div()
+                    .id("files-header")
                     .h(px(38.))
                     .px_3()
                     .flex()
@@ -531,12 +1385,21 @@ impl Workspace {
                     .gap_1()
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("Files")
-                    .child(icon(IconName::ChevronDown, 12., MUTED)),
+                    .child(icon(IconName::ChevronDown, 12., MUTED))
+                    .on_click(Self::menu_on_click(cx, |this| this.project_menu())),
             )
             .child(tree)
     }
 
-    // ---- center: welcome / editor / results --------------------------------
+    pub fn tab_menu(&self, id: usize) -> Vec<MenuItem> {
+        vec![
+            MenuItem::new("Close", Act::CloseTab(id)).key("⌘W"),
+            MenuItem::new("Close Others", Act::CloseOthers(id)),
+            MenuItem::new("Close All", Act::CloseAll),
+        ]
+    }
+
+    // ---- center ----------------------------------------------------------------------------
 
     fn welcome(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let actions = div()
@@ -544,15 +1407,14 @@ impl Workspace {
             .gap_3()
             .child(
                 welcome_button("w-console", IconName::SquareTerminal, "New Query Console", true)
-                    .on_click(cx.listener(|this, _, window, cx| this.new_console(None, window, cx))),
+                    .on_click(Self::on_act(cx, Act::NewConsole(None))),
             )
             .child(
-                welcome_button("w-browse", IconName::Database, "Browse Demo Data", false)
-                    .on_click(cx.listener(|this, _, window, cx| this.open_table("customers", window, cx))),
+                welcome_button("w-source", IconName::Database, "New Data Source", false)
+                    .on_click(Self::on_act(cx, Act::NewDataSource)),
             )
             .child(
-                welcome_button("w-help", IconName::BookOpen, "Online Help", false)
-                    .on_click(|_, _, cx| cx.open_url("https://www.sqlite.org/lang.html")),
+                welcome_button("w-help", IconName::BookOpen, "Online Help", false).on_click(Self::on_act(cx, Act::OpenHelp)),
             );
         let shortcut = |label: &'static str, keys: &'static str| {
             div()
@@ -563,12 +1425,11 @@ impl Workspace {
         };
         let footer = div()
             .flex()
-            .gap_6()
-            .text_color(rgb(MUTED))
-            .child(footer_item(IconName::Plug, "Plugins"))
-            .child(footer_item(IconName::Moon, "Theme: Islands Dark"))
-            .child(footer_item(IconName::Keyboard, "Keymap: macOS"))
-            .child(footer_item(IconName::Globe, "DBCraft on GitHub"));
+            .gap_4()
+            .child(footer_item("f-settings", IconName::Settings, "Settings").on_click(Self::on_act(cx, Act::OpenSettings)))
+            .child(
+                footer_item("f-keys", IconName::Keyboard, "Keyboard Shortcuts").on_click(Self::on_act(cx, Act::OpenKeymap)),
+            );
         div()
             .flex_1()
             .flex()
@@ -584,6 +1445,7 @@ impl Workspace {
                     .gap_2()
                     .child(shortcut("Run Statement", "⌘ ↵"))
                     .child(shortcut("New Query Console", "⌘ T"))
+                    .child(shortcut("Search Everywhere", "⇧ ⌘ A"))
                     .child(shortcut("Toggle Explorer", "⌘ 1")),
             )
             .child(div().flex_1())
@@ -603,8 +1465,9 @@ impl Workspace {
             .border_color(rgb(GRID_LINE))
             .children(self.tabs.iter().enumerate().map(|(index, tab)| {
                 let active = index == self.active;
+                let id = tab.id;
                 div()
-                    .id(SharedString::from(format!("tab-{}", tab.id)))
+                    .id(SharedString::from(format!("tab-{id}")))
                     .group("tab")
                     .h_full()
                     .flex_shrink_0()
@@ -618,11 +1481,18 @@ impl Workspace {
                     .text_color(rgb(if active { TEXT } else { MUTED }))
                     .hover(|s| s.text_color(rgb(TEXT)))
                     .on_click(cx.listener(move |this, _, _, cx| this.activate(index, cx)))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                            let items = this.tab_menu(id);
+                            this.open_menu(event.position, items, cx);
+                        }),
+                    )
                     .child(icon(tab_icon(tab.kind), 14., tab_icon_color(tab.kind)))
                     .child(tab.title.clone())
                     .child(
                         div()
-                            .id(SharedString::from(format!("tab-close-{}", tab.id)))
+                            .id(SharedString::from(format!("tab-close-{id}")))
                             .size(px(18.))
                             .rounded(px(4.))
                             .flex()
@@ -632,9 +1502,10 @@ impl Workspace {
                             .when(active, |d| d.visible())
                             .group_hover("tab", |s| s.visible())
                             .hover(|s| s.bg(rgb(HOVER)))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
-                                this.close_tab(index, cx);
+                                this.close_tab(id, cx);
                             }))
                             .child(icon(IconName::X, 12., MUTED)),
                     )
@@ -643,6 +1514,7 @@ impl Workspace {
 
     fn editor_toolbar(&self, tab: &QueryTab, cx: &mut Context<Self>) -> impl IntoElement {
         let runnable = tab.kind != TabKind::Ddl;
+        let source_name = self.source(tab.source).map(|s| s.cfg.name.clone()).unwrap_or_else(|| "No data source".into());
         let run = div()
             .id("run")
             .h(px(26.))
@@ -654,9 +1526,14 @@ impl Workspace {
             .when(runnable && !tab.running, |d| d.hover(|s| s.bg(rgb(HOVER))))
             .when(!runnable || tab.running, |d| d.opacity(0.45))
             .tooltip(|window, cx| Tooltip::new("Execute  ⌘↵").build(window, cx))
-            .on_click(cx.listener(|this, _, _, cx| this.run_query(cx)))
+            .on_click(cx.listener(|this, _, _, cx| this.run_active(cx)))
             .child(icon(IconName::Play, 15., RUN))
             .when(tab.running, |d| d.child(div().text_xs().text_color(rgb(MUTED)).child("Running…")));
+        let tx_label = match (tab.manual_tx, tab.in_tx) {
+            (false, _) => "Tx: Auto",
+            (true, false) => "Tx: Manual",
+            (true, true) => "Tx: Manual • open",
+        };
         div()
             .h(px(36.))
             .flex_shrink_0()
@@ -665,17 +1542,38 @@ impl Workspace {
             .items_center()
             .gap_1()
             .child(run)
-            .child(separator())
-            .child(div().px_2().text_xs().text_color(rgb(MUTED)).child("Tx: Auto"))
-            .child(separator())
-            .child(div().px_2().text_xs().text_color(rgb(MUTED)).child("Playground"))
+            .when(runnable, |d| {
+                d.child(separator())
+                    .child(
+                        chip("tx-mode")
+                            .h(px(24.))
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child(tx_label)
+                            .child(icon(IconName::ChevronDown, 11., MUTED))
+                            .on_click(Self::menu_on_click(cx, |this| this.tx_menu())),
+                    )
+                    .when(tab.manual_tx, |d| {
+                        d.child(
+                            tool_button("tx-commit", IconName::Check, "Commit", false)
+                                .when(!tab.in_tx, |b| b.opacity(0.4))
+                                .when(tab.in_tx, |b| b.on_click(Self::on_act(cx, Act::Commit))),
+                        )
+                        .child(
+                            tool_button("tx-rollback", IconName::Undo2, "Roll Back", false)
+                                .when(!tab.in_tx, |b| b.opacity(0.4))
+                                .when(tab.in_tx, |b| b.on_click(Self::on_act(cx, Act::Rollback))),
+                        )
+                    })
+            })
             .child(div().flex_1())
             .child(
-                chip("schema-select")
+                chip("source-picker")
                     .text_xs()
                     .child(icon(IconName::Database, 13., DB_ICON))
-                    .child(if runnable { "Demo.main" } else { "read-only DDL" })
-                    .child(icon(IconName::ChevronDown, 11., MUTED)),
+                    .child(if runnable { format!("{source_name}.main") } else { format!("{source_name} (DDL, read-only)") })
+                    .child(icon(IconName::ChevronDown, 11., MUTED))
+                    .when(runnable, |c| c.on_click(Self::menu_on_click(cx, |this| this.source_picker_menu()))),
             )
     }
 
@@ -712,20 +1610,9 @@ impl Workspace {
             .border_color(rgb(GRID_LINE))
             .child(div().px_2().font_weight(FontWeight::SEMIBOLD).child("Services"))
             .child(view_tab("rv-output", "Output".into(), IconName::ListTree, ResultView::Output))
-            .child(view_tab(
-                "rv-grid",
-                format!("{} [Result]", tab.title),
-                IconName::Table2,
-                ResultView::Grid,
-            ))
+            .child(view_tab("rv-grid", format!("{} [Result]", tab.title), IconName::Table2, ResultView::Grid))
             .child(div().flex_1())
-            .child(
-                tool_button("hide-results", IconName::Minus, "Hide", false).on_click(cx.listener(|this, _, _, cx| {
-                    this.show_results = false;
-                    cx.notify();
-                })),
-            );
-
+            .child(tool_button("hide-results", IconName::Minus, "Hide", false).on_click(Self::on_act(cx, Act::ToggleResults)));
         let body = match tab.view {
             ResultView::Output => self.output_log(tab).into_any_element(),
             ResultView::Grid => self.grid(tab, cx).into_any_element(),
@@ -772,9 +1659,15 @@ impl Workspace {
     fn grid(&self, tab: &QueryTab, cx: &mut Context<Self>) -> impl IntoElement {
         let summary = match (&tab.result, tab.running) {
             (_, true) => "Executing…".to_owned(),
-            (Some(r), _) => format!("{} row{}", r.rows.len(), if r.rows.len() == 1 { "" } else { "s" }),
+            (Some(r), _) => format!(
+                "{} row{}{}",
+                r.rows.len(),
+                if r.rows.len() == 1 { "" } else { "s" },
+                if r.truncated { " (limit reached)" } else { "" }
+            ),
             (None, _) => "No result".to_owned(),
         };
+        let has_result = tab.result.is_some();
         let toolbar = div()
             .h(px(32.))
             .flex_shrink_0()
@@ -785,31 +1678,35 @@ impl Workspace {
             .child(div().px_2().text_xs().text_color(rgb(MUTED)).child(summary))
             .child(separator())
             .child(
-                tool_button("grid-reload", IconName::RefreshCw, "Reload Page", false)
-                    .on_click(cx.listener(|this, _, _, cx| this.run_query(cx))),
+                tool_button("grid-reload", IconName::RefreshCw, "Reload (run again)", false)
+                    .on_click(cx.listener(|this, _, _, cx| this.run_active(cx))),
             )
             .child(div().flex_1())
             .child(
                 chip("copy-csv")
                     .text_xs()
-                    .when(tab.result.is_none(), |d| d.opacity(0.4))
+                    .when(!has_result, |d| d.opacity(0.4))
                     .child(icon(IconName::Copy, 13., MUTED))
-                    .child(if self.copied { "Copied" } else { "CSV" })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if let Some(result) = this.tabs.get(this.active).and_then(|t| t.result.as_ref()) {
-                            cx.write_to_clipboard(ClipboardItem::new_string(result.csv()));
-                            this.copied = true;
-                            cx.notify();
-                        }
-                    })),
+                    .child(if self.copied { "Copied" } else { "Copy CSV" })
+                    .when(has_result, |d| d.on_click(Self::on_act(cx, Act::CopyCsv))),
+            )
+            .child(
+                chip("export-csv")
+                    .text_xs()
+                    .when(!has_result, |d| d.opacity(0.4))
+                    .child(icon(IconName::Download, 13., MUTED))
+                    .child("Export")
+                    .when(has_result, |d| d.on_click(Self::on_act(cx, Act::ExportCsv))),
             );
 
-        let mut area = div().id("grid").flex_1().min_h_0().overflow_scroll();
+        let area = div().id("grid").flex_1().min_h_0().overflow_scroll();
         let Some(result) = &tab.result else {
             return div().flex_1().min_h_0().flex().flex_col().child(toolbar).child(
-                area.p_4()
-                    .text_color(rgb(FAINT))
-                    .child(if tab.running { "Running query…" } else { "Run a statement to see its result  ⌘↵" }),
+                area.p_4().text_color(rgb(FAINT)).child(if tab.running {
+                    "Running query…"
+                } else {
+                    "Run a statement to see its result  ⌘↵"
+                }),
             );
         };
 
@@ -819,7 +1716,7 @@ impl Workspace {
             .enumerate()
             .map(|(i, name)| {
                 let longest = result.rows.iter().map(|r| r[i].chars().count()).max().unwrap_or(0);
-                (longest.max(name.chars().count() + 2) as f32 * 7.8 + 28.).clamp(72., 360.)
+                (longest.max(name.chars().count() + 4) as f32 * 7.8 + 28.).clamp(72., 360.)
             })
             .collect();
         let gutter = 44.;
@@ -830,20 +1727,36 @@ impl Workspace {
             .h(px(28.))
             .bg(rgb(RAISED))
             .text_color(rgb(TEXT))
-            .child(grid_cell(div(), gutter).border_r_1().border_color(rgb(GRID_LINE)));
-        for (name, width) in result.columns.iter().zip(&widths) {
+            .child(grid_cell(gutter).border_r_1().border_color(rgb(GRID_LINE)));
+        for (column, (name, width)) in result.columns.iter().zip(&widths).enumerate() {
+            let sorted = tab.sort.filter(|(c, _)| *c == column).map(|(_, asc)| asc);
             header = header.child(
-                grid_cell(div(), *width)
+                grid_cell(*width)
+                    .id(("col", column))
                     .gap_1()
                     .border_r_1()
                     .border_color(rgb(ISLAND))
+                    .hover(|s| s.bg(rgb(HOVER)))
                     .child(icon(IconName::Columns3, 11., FAINT))
-                    .child(name.clone()),
+                    .child(name.clone())
+                    .child(div().flex_1())
+                    .children(sorted.map(|asc| icon(if asc { IconName::ArrowUp } else { IconName::ArrowDown }, 12., ACCENT)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(tab) = this.tabs.get_mut(this.active) {
+                            tab.sort = match tab.sort {
+                                Some((c, true)) if c == column => Some((column, false)),
+                                Some((c, false)) if c == column => None,
+                                _ => Some((column, true)),
+                            };
+                        }
+                        cx.notify();
+                    })),
             );
         }
 
         let mut grid = div().w(px(total)).font_family(MONO_FONT).text_xs().child(header);
-        for (row_index, row) in result.rows.iter().enumerate() {
+        for (position, row_index) in tab.order().into_iter().enumerate() {
+            let row = &result.rows[row_index];
             let selected = tab.selected_row == Some(row_index);
             let mut line = div()
                 .id(("row", row_index))
@@ -860,15 +1773,31 @@ impl Workspace {
                     cx.notify();
                 }))
                 .child(
-                    grid_cell(div(), gutter)
+                    grid_cell(gutter)
                         .justify_end()
                         .text_color(rgb(FAINT))
                         .border_r_1()
                         .border_color(rgb(GRID_LINE))
-                        .child((row_index + 1).to_string()),
+                        .child((position + 1).to_string()),
                 );
-            for (value, width) in row.iter().zip(&widths) {
-                let cell = grid_cell(div(), *width).border_r_1().border_color(rgb(GRID_LINE));
+            for (column, (value, width)) in row.iter().zip(&widths).enumerate() {
+                let cell = grid_cell(*width)
+                    .border_r_1()
+                    .border_color(rgb(GRID_LINE))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                            if let Some(tab) = this.tabs.get_mut(this.active) {
+                                tab.selected_row = Some(row_index);
+                            }
+                            let items = vec![
+                                MenuItem::new("Copy Value", Act::CopyCell(row_index, column)).icon(IconName::Copy),
+                                MenuItem::new("Copy Row", Act::CopyRow(row_index, false)),
+                                MenuItem::new("Copy Row as CSV", Act::CopyRow(row_index, true)),
+                            ];
+                            this.open_menu(event.position, items, cx);
+                        }),
+                    );
                 line = line.child(if value == "NULL" {
                     cell.italic().text_color(rgb(FAINT)).child("<null>")
                 } else if value.parse::<f64>().is_ok() {
@@ -882,29 +1811,24 @@ impl Workspace {
         if result.rows.is_empty() {
             grid = grid.child(div().p_4().text_color(rgb(FAINT)).child("Query completed. No rows matched."));
         }
-        area = area.child(grid);
-        div().flex_1().min_h_0().flex().flex_col().child(toolbar).child(area)
+        div().flex_1().min_h_0().flex().flex_col().child(toolbar).child(area.child(grid))
     }
 
-    fn status_bar(&self) -> impl IntoElement {
-        let mut crumbs = div()
-            .flex()
-            .items_center()
-            .gap_1()
-            .child(icon(IconName::Folder, 12., MUTED))
-            .child("default");
-        if let Some(tab) = self.tabs.get(self.active) {
+    fn status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut crumbs =
+            div().flex().items_center().gap_1().child(icon(IconName::Folder, 12., MUTED)).child("default");
+        let tab = self.tabs.get(self.active);
+        if let Some(tab) = tab {
+            let source = self.source(tab.source).map(|s| s.cfg.name.clone()).unwrap_or_default();
             crumbs = crumbs
                 .child(icon(IconName::ChevronRight, 11., FAINT))
-                .child("Demo")
+                .child(source)
                 .child(icon(IconName::ChevronRight, 11., FAINT))
                 .child("main")
                 .child(icon(IconName::ChevronRight, 11., FAINT))
-                .child(file_name(tab));
+                .child(tab.file_name());
         }
-        let detail = self
-            .tabs
-            .get(self.active)
+        let detail = tab
             .and_then(|t| t.result.as_ref())
             .map(|r| format!("{} rows · {:.1} ms", r.rows.len(), r.elapsed.as_secs_f64() * 1000.))
             .unwrap_or_default();
@@ -927,13 +1851,29 @@ impl Workspace {
                     .child(detail)
                     .child("SQLite")
                     .child("UTF-8")
-                    .child(icon(IconName::Bell, 13., MUTED)),
+                    .child(
+                        div()
+                            .id("bell")
+                            .relative()
+                            .size(px(20.))
+                            .rounded(px(4.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .hover(|s| s.bg(rgb(HOVER)))
+                            .tooltip(|window, cx| Tooltip::new("Notifications").build(window, cx))
+                            .on_click(Self::on_act(cx, Act::OpenNotifications))
+                            .child(icon(IconName::Bell, 13., if self.unread { TEXT } else { MUTED }))
+                            .when(self.unread, |d| {
+                                d.child(div().absolute().top(px(2.)).right(px(2.)).size(px(6.)).rounded_full().bg(rgb(ACCENT)))
+                            }),
+                    ),
             )
     }
 }
 
 impl Render for Workspace {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let center = match self.tabs.get(self.active) {
             None => island().flex_1().min_w_0().child(self.welcome(cx)).into_any_element(),
             Some(tab) => island()
@@ -942,17 +1882,25 @@ impl Render for Workspace {
                 .child(self.tab_bar(cx))
                 .child(self.editor_toolbar(tab, cx))
                 .child(
-                    div()
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_hidden()
-                        .child(Editor::new(&tab.editor).h_full().bordered(false).aria_label("SQL editor")),
+                    div().flex_1().min_h_0().overflow_hidden().child(
+                        Editor::new(&tab.editor)
+                            .h_full()
+                            .bordered(false)
+                            .readonly(tab.kind == TabKind::Ddl)
+                            .aria_label("SQL editor"),
+                    ),
                 )
                 .when(self.show_results && tab.kind != TabKind::Ddl, |d| d.child(self.results(tab, cx)))
                 .into_any_element(),
         };
+        let overlay = if self.menu.is_some() || self.modal.is_some() || self.toast.is_some() {
+            Some(self.overlay(window, cx))
+        } else {
+            None
+        };
 
         div()
+            .relative()
             .size_full()
             .flex()
             .flex_col()
@@ -961,12 +1909,20 @@ impl Render for Workspace {
             .text_size(px(13.))
             .font_family(UI_FONT)
             .track_focus(&self.focus)
-            .on_action(cx.listener(|this, _: &RunQuery, _, cx| this.run_query(cx)))
-            .on_action(cx.listener(|this, _: &NewConsole, window, cx| this.new_console(None, window, cx)))
-            .on_action(cx.listener(|this, _: &CloseTab, _, cx| this.close_tab(this.active, cx)))
-            .on_action(cx.listener(|this, _: &ToggleExplorer, _, cx| {
-                this.show_explorer = !this.show_explorer;
-                cx.notify();
+            .on_action(cx.listener(|this, _: &RunQuery, _, cx| this.run_active(cx)))
+            .on_action(cx.listener(|this, _: &NewConsole, window, cx| this.new_console(None, None, window, cx)))
+            .on_action(cx.listener(|this, _: &CloseTab, _, cx| {
+                if let Some(id) = this.tabs.get(this.active).map(|t| t.id) {
+                    this.close_tab(id, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ToggleExplorer, window, cx| this.do_act(Act::ToggleExplorer, window, cx)))
+            .on_action(cx.listener(|this, _: &SearchEverywhere, window, cx| this.do_act(Act::OpenSearch, window, cx)))
+            .on_action(cx.listener(|this, _: &OpenSettings, window, cx| this.do_act(Act::OpenSettings, window, cx)))
+            .on_action(cx.listener(|this, _: &Cancel, window, cx| {
+                if this.menu.is_some() || this.modal.is_some() {
+                    this.close_overlay(window, cx);
+                }
             }))
             .child(self.title_bar(cx))
             .child(
@@ -980,147 +1936,17 @@ impl Render for Workspace {
                     .child(center)
                     .when(self.show_files, |d| d.child(self.files(cx))),
             )
-            .child(self.status_bar())
+            .child(self.status_bar(cx))
+            .children(overlay)
     }
 }
 
-// ---- small building blocks ------------------------------------------------
+// ---- helpers ------------------------------------------------------------------------------
 
-fn icon(name: IconName, size: f32, color: u32) -> Icon {
-    Icon::new(name).size(px(size)).text_color(rgb(color))
-}
-
-fn island() -> Div {
-    div().h_full().flex().flex_col().bg(rgb(ISLAND)).rounded(px(10.)).overflow_hidden()
-}
-
-fn island_header(title: &'static str) -> impl IntoElement {
-    div().h(px(38.)).flex_shrink_0().px_3().flex().items_center().font_weight(FontWeight::SEMIBOLD).child(title)
-}
-
-fn separator() -> impl IntoElement {
-    div().w(px(1.)).h(px(16.)).mx(px(3.)).bg(rgb(BORDER))
-}
-
-/// Text plus icons with a hover background, as in the title bar widgets.
-fn chip(id: &'static str) -> Stateful<Div> {
-    div()
-        .id(id)
-        .h(px(28.))
-        .px_2()
-        .rounded(px(6.))
-        .flex()
-        .items_center()
-        .gap(px(6.))
-        .hover(|s| s.bg(rgb(HOVER)))
-}
-
-fn tool_button(id: &'static str, glyph: IconName, tip: &'static str, active: bool) -> Stateful<Div> {
-    div()
-        .id(id)
-        .size(px(28.))
-        .flex_shrink_0()
-        .rounded(px(6.))
-        .flex()
-        .items_center()
-        .justify_center()
-        .when(active, |d| d.bg(rgb(0x393b40)))
-        .when(!active, |d| d.hover(|s| s.bg(rgb(HOVER))))
-        .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
-        .child(icon(glyph, 16., if active { TEXT } else { MUTED }))
-}
-
-fn text_button(id: &'static str, label: &'static str, tip: &'static str) -> Stateful<Div> {
-    div()
-        .id(id)
-        .h(px(28.))
-        .px(px(6.))
-        .rounded(px(6.))
-        .flex()
-        .items_center()
-        .text_xs()
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(rgb(MUTED))
-        .hover(|s| s.bg(rgb(HOVER)))
-        .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
-        .child(label)
-}
-
-fn tree_row(
-    id: impl Into<ElementId>,
-    depth: usize,
-    expanded: Option<bool>,
-    glyph: Icon,
-    label: impl Into<SharedString>,
-    selected: bool,
-) -> Stateful<Div> {
-    let chevron = div().w(px(14.)).flex_shrink_0().flex().justify_center().children(expanded.map(|open| {
-        icon(if open { IconName::ChevronDown } else { IconName::ChevronRight }, 12., MUTED)
-    }));
-    div()
-        .id(id)
-        .h(px(26.))
-        .mx(px(6.))
-        .pl(px(6. + depth as f32 * 16.))
-        .pr_2()
-        .rounded(px(6.))
-        .flex()
-        .flex_shrink_0()
-        .items_center()
-        .gap(px(6.))
-        .whitespace_nowrap()
-        .when(selected, |d| d.bg(rgb(SELECTED)))
-        .when(!selected, |d| d.hover(|s| s.bg(rgb(HOVER))))
-        .child(chevron)
-        .child(glyph)
-        .child(label.into())
-}
-
-fn hint(text: String) -> impl IntoElement {
-    div().text_color(rgb(FAINT)).overflow_hidden().text_ellipsis().child(text)
-}
-
-fn badge(text: &'static str) -> impl IntoElement {
-    div()
-        .px(px(4.))
-        .rounded(px(4.))
-        .border_1()
-        .border_color(rgb(BORDER))
-        .text_size(px(11.))
-        .text_color(rgb(FAINT))
-        .child(text)
-}
-
-fn welcome_button(id: &'static str, glyph: IconName, label: &'static str, focused: bool) -> Stateful<Div> {
-    div()
-        .id(id)
-        .h(px(44.))
-        .px_4()
-        .rounded(px(8.))
-        .flex()
-        .items_center()
-        .gap_2()
-        .bg(rgb(RAISED))
-        .border_2()
-        .border_color(if focused { rgb(ACCENT) } else { rgb(RAISED) })
-        .hover(|s| s.bg(rgb(HOVER)))
-        .child(icon(glyph, 16., TEXT))
-        .child(label)
-}
-
-fn footer_item(glyph: IconName, label: &'static str) -> impl IntoElement {
-    div().flex().items_center().gap_1().child(icon(glyph, 13., MUTED)).child(label)
-}
-
-fn grid_cell(cell: Div, width: f32) -> Div {
-    cell.w(px(width))
-        .flex_shrink_0()
-        .h_full()
-        .px_2()
-        .flex()
-        .items_center()
-        .overflow_hidden()
-        .whitespace_nowrap()
+fn csv_of(tab: &QueryTab) -> Option<String> {
+    let result = tab.result.as_ref()?;
+    let order = tab.order();
+    Some(db::rows_csv(&result.columns, order.into_iter().map(|i| &result.rows[i])))
 }
 
 fn tab_icon(kind: TabKind) -> IconName {
@@ -1136,12 +1962,5 @@ fn tab_icon_color(kind: TabKind) -> u32 {
         TabKind::Console => DB_ICON,
         TabKind::Table => TABLE_ICON,
         TabKind::Ddl => 0xcf8e6d,
-    }
-}
-
-fn file_name(tab: &QueryTab) -> String {
-    match tab.kind {
-        TabKind::Console => format!("{}.sql", tab.title),
-        _ => tab.title.clone(),
     }
 }
