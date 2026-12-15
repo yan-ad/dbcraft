@@ -251,3 +251,25 @@ pub fn choice(
         .when(!selected, |d| d.hover(|s| s.bg(rgb(HOVER))))
         .child(label.into())
 }
+
+/// Tree / list icon for a data source engine.
+pub fn kind_icon(kind: dbcraft::db::Kind) -> IconName {
+    use dbcraft::db::Kind;
+    match kind {
+        Kind::Sqlite | Kind::Postgres | Kind::MySql | Kind::MariaDb => IconName::Database,
+        Kind::Mongo => IconName::Leaf,
+        Kind::Redis => IconName::Zap,
+    }
+}
+
+pub fn kind_color(kind: dbcraft::db::Kind) -> u32 {
+    use dbcraft::db::Kind;
+    match kind {
+        Kind::Sqlite => 0x6fa8dc,
+        Kind::Postgres => 0x5b8fd9,
+        Kind::MySql => 0x4aa3c8,
+        Kind::MariaDb => 0xc99a5b,
+        Kind::Mongo => 0x56b36b,
+        Kind::Redis => 0xe0584d,
+    }
+}

@@ -3,9 +3,9 @@
 use crate::{
     theme::*,
     ui::*,
-    workspace::{Act, DsForm, Menu, MenuItem, Modal, SearchState, Workspace, quote_ident},
+    workspace::{Act, DsForm, Menu, MenuItem, Modal, SearchState, Workspace},
 };
-use dbcraft::db::{self, DataSource, ObjectKind};
+use dbcraft::db::{self, DataSource, Kind, ObjectKind, Ssl};
 use gpui_kit::{
     assets::IconName,
     component::{
@@ -30,79 +30,228 @@ pub struct Hit {
 impl Workspace {
     // ---- data source dialog -------------------------------------------------------
 
+    fn text_input(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        placeholder: &str,
+        value: impl Into<SharedString>,
+        masked: bool,
+    ) -> Entity<InputState> {
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(placeholder.to_owned())
+                .default_value(value)
+        });
+        if masked {
+            input.update(cx, |state, cx| state.set_masked(true, window, cx));
+        }
+        cx.subscribe_in(
+            &input,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { .. } => this.apply_ds_form(true, window, cx),
+                InputEvent::Change => {
+                    if let Some(Modal::DataSource(form)) = &mut this.modal {
+                        form.test = None;
+                    }
+                }
+                _ => {}
+            },
+        )
+        .detach();
+        input
+    }
+
+    fn unique_name(&self, kind: Kind) -> String {
+        let taken = self
+            .sources
+            .iter()
+            .filter(|s| s.cfg.name.starts_with(kind.label()))
+            .count();
+        if taken == 0 {
+            kind.label().into()
+        } else {
+            format!("{} {}", kind.label(), taken + 1)
+        }
+    }
+
     pub fn open_ds_form(
         &mut self,
         editing: Option<u64>,
+        kind: Kind,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let existing = editing
             .and_then(|id| self.source(id))
             .map(|s| s.cfg.clone());
-        let name = existing
-            .as_ref()
-            .map(|c| c.name.clone())
-            .unwrap_or_else(|| {
-                let taken = self
-                    .sources
-                    .iter()
-                    .filter(|s| s.cfg.name.starts_with("SQLite"))
-                    .count();
-                if taken == 0 {
-                    "SQLite".into()
-                } else {
-                    format!("SQLite {}", taken + 1)
-                }
-            });
-        let path = existing
-            .as_ref()
-            .and_then(|c| c.path.clone())
-            .unwrap_or_default();
-        let builtin = existing.as_ref().is_some_and(|c| c.path.is_none());
-        let name_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Name")
-                .default_value(name)
+        let cfg = existing.clone().unwrap_or_else(|| {
+            let mut cfg = DataSource::blank(0, self.unique_name(kind), kind);
+            cfg.path = Some(String::new());
+            cfg
         });
-        let path_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder(if builtin {
+        let builtin = existing
+            .as_ref()
+            .is_some_and(|c| c.kind == Kind::Sqlite && c.path.is_none());
+        let form = DsForm {
+            editing,
+            kind: cfg.kind,
+            name: Self::text_input(window, cx, "Name", cfg.name.clone(), false),
+            host: Self::text_input(window, cx, "localhost", cfg.host.clone(), false),
+            port: Self::text_input(
+                window,
+                cx,
+                "Port",
+                if cfg.port == 0 {
+                    String::new()
+                } else {
+                    cfg.port.to_string()
+                },
+                false,
+            ),
+            user: Self::text_input(window, cx, "User", cfg.user.clone(), false),
+            password: Self::text_input(window, cx, "Password", cfg.password.clone(), true),
+            database: Self::text_input(
+                window,
+                cx,
+                cfg.kind.database_hint(),
+                cfg.database.clone(),
+                false,
+            ),
+            url: Self::text_input(
+                window,
+                cx,
+                "Optional, e.g. a full connection URL",
+                cfg.url.clone(),
+                false,
+            ),
+            path: Self::text_input(
+                window,
+                cx,
+                if builtin {
                     "Built-in demo database"
                 } else {
                     "/path/to/database.db  (or :memory:)"
-                })
-                .default_value(path)
-        });
-        for input in [&name_input, &path_input] {
-            cx.subscribe_in(input, window, |this, _, event: &InputEvent, window, cx| {
-                if let InputEvent::PressEnter { .. } = event {
-                    this.apply_ds_form(true, window, cx);
-                }
-            })
-            .detach();
-        }
-        name_input.read(cx).focus_handle(cx).focus(window, cx);
-        self.modal = Some(Modal::DataSource(DsForm {
-            editing,
-            name: name_input,
-            path: path_input,
-            read_only: existing.is_some_and(|c| c.read_only),
+                },
+                cfg.path.clone().unwrap_or_default(),
+                false,
+            ),
+            ssl: cfg.ssl,
+            read_only: cfg.read_only,
+            schemas: cfg.schemas.clone(),
             testing: false,
             test: None,
-        }));
+        };
+        form.name.read(cx).focus_handle(cx).focus(window, cx);
+        self.modal = Some(Modal::DataSource(form));
         cx.notify();
     }
 
-    fn form_values(&self, cx: &App) -> Option<(Option<u64>, String, String, bool)> {
+    /// Switches the engine of the form being edited, adopting that engine's defaults for
+    /// fields the user has not changed.
+    fn set_form_kind(&mut self, kind: Kind, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Modal::DataSource(form)) = &mut self.modal else {
+            return;
+        };
+        if form.kind == kind || form.editing.is_some() {
+            return;
+        }
+        let old = form.kind;
+        let untouched = |input: &Entity<InputState>, cx: &App, default: String| {
+            let value = input.read(cx).value();
+            value.is_empty() || *value == default
+        };
+        if untouched(&form.port, cx, old.default_port().to_string()) {
+            let port = if kind.default_port() == 0 {
+                String::new()
+            } else {
+                kind.default_port().to_string()
+            };
+            form.port.update(cx, |i, cx| i.set_value(port, window, cx));
+        }
+        if untouched(&form.user, cx, old.default_user().to_owned()) {
+            form.user.update(cx, |i, cx| {
+                i.set_value(kind.default_user().to_owned(), window, cx)
+            });
+        }
+        if untouched(&form.host, cx, "localhost".into()) && kind.is_remote() {
+            form.host
+                .update(cx, |i, cx| i.set_value("localhost", window, cx));
+        }
+        let current = form.name.read(cx).value().to_string();
+        let generic = current.starts_with(old.label());
+        form.kind = kind;
+        form.test = None;
+        let taken = self
+            .sources
+            .iter()
+            .filter(|s| s.cfg.name.starts_with(kind.label()))
+            .count();
+        if generic {
+            let name = if taken == 0 {
+                kind.label().to_owned()
+            } else {
+                format!("{} {}", kind.label(), taken + 1)
+            };
+            if let Some(Modal::DataSource(form)) = &self.modal {
+                form.name.update(cx, |i, cx| i.set_value(name, window, cx));
+            }
+        }
+        cx.notify();
+    }
+
+    /// Builds a data source from the dialog fields.
+    fn form_config(&self, cx: &App) -> Option<DataSource> {
         let Some(Modal::DataSource(form)) = &self.modal else {
             return None;
         };
-        Some((
-            form.editing,
-            form.name.read(cx).value().trim().to_owned(),
-            form.path.read(cx).value().trim().to_owned(),
-            form.read_only,
-        ))
+        let value = |input: &Entity<InputState>| input.read(cx).value().trim().to_owned();
+        let mut cfg = DataSource::blank(form.editing.unwrap_or(0), value(&form.name), form.kind);
+        if form.kind == Kind::Sqlite {
+            let path = value(&form.path);
+            cfg.path = if path.is_empty() { None } else { Some(path) };
+        } else {
+            cfg.host = value(&form.host);
+            cfg.port = value(&form.port).parse().unwrap_or(0);
+            cfg.user = value(&form.user);
+            // Passwords keep their exact spacing.
+            cfg.password = form.password.read(cx).value().to_string();
+            cfg.database = value(&form.database);
+            cfg.url = value(&form.url);
+            cfg.ssl = form.ssl;
+            cfg.schemas = form.schemas.clone();
+        }
+        cfg.read_only = form.read_only;
+        Some(cfg)
+    }
+
+    fn validate_config(&self, cfg: &DataSource, cx: &App) -> Result<(), String> {
+        if cfg.name.is_empty() {
+            return Err("Name is required.".into());
+        }
+        let Some(Modal::DataSource(form)) = &self.modal else {
+            return Ok(());
+        };
+        let builtin = form
+            .editing
+            .and_then(|id| self.source(id))
+            .is_some_and(|s| s.cfg.kind == Kind::Sqlite && s.cfg.path.is_none());
+        match cfg.kind {
+            Kind::Sqlite if cfg.path.is_none() && !builtin => {
+                Err("Specify a file or :memory:.".into())
+            }
+            Kind::Sqlite => Ok(()),
+            _ => {
+                if cfg.url.is_empty() && cfg.host.is_empty() {
+                    return Err("Host is required.".into());
+                }
+                let port = form.port.read(cx).value().trim().to_owned();
+                if cfg.url.is_empty() && !port.is_empty() && port.parse::<u16>().is_err() {
+                    return Err("Port must be a number between 1 and 65535.".into());
+                }
+                Ok(())
+            }
+        }
     }
 
     fn set_form_message(&mut self, result: Option<Result<String, String>>, testing: bool) {
@@ -113,27 +262,33 @@ impl Workspace {
     }
 
     pub fn apply_ds_form(&mut self, close: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((editing, name, path, read_only)) = self.form_values(cx) else {
+        let Some(mut cfg) = self.form_config(cx) else {
             return;
         };
-        let builtin = editing
-            .and_then(|id| self.source(id))
-            .is_some_and(|s| s.cfg.path.is_none());
-        if name.is_empty() || (path.is_empty() && !builtin) {
-            self.set_form_message(Some(Err("Name and file are required.".into())), false);
+        if let Err(error) = self.validate_config(&cfg, cx) {
+            self.set_form_message(Some(Err(error)), false);
             cx.notify();
             return;
         }
-        let path = if path.is_empty() { None } else { Some(path) };
+        let editing = cfg.id.ne(&0).then_some(cfg.id);
+        let name = cfg.name.clone();
         let id = match editing {
             Some(id) => {
                 let Some(source) = self.sources.iter_mut().find(|s| s.cfg.id == id) else {
                     return;
                 };
-                let changed = source.cfg.path != path || source.cfg.read_only != read_only;
-                source.cfg.name = name.clone();
-                source.cfg.path = path;
-                source.cfg.read_only = read_only;
+                // The built-in demo keeps its (absent) path.
+                if source.cfg.kind == Kind::Sqlite && source.cfg.path.is_none() {
+                    cfg.path = None;
+                }
+                let changed = DataSource {
+                    name: String::new(),
+                    ..cfg.clone()
+                } != DataSource {
+                    name: String::new(),
+                    ..source.cfg.clone()
+                };
+                source.cfg = cfg;
                 self.save_sources(cx);
                 if changed {
                     self.connect(id, cx);
@@ -143,12 +298,7 @@ impl Workspace {
             None => {
                 let id = self.next_source_id;
                 self.next_source_id += 1;
-                let cfg = DataSource {
-                    id,
-                    name: name.clone(),
-                    path,
-                    read_only,
-                };
+                cfg.id = id;
                 self.add_source(cfg, cx);
                 id
             }
@@ -172,23 +322,15 @@ impl Workspace {
     }
 
     pub fn test_ds_form(&mut self, cx: &mut Context<Self>) {
-        let Some((editing, name, path, read_only)) = self.form_values(cx) else {
+        let Some(cfg) = self.form_config(cx) else {
             return;
         };
-        let builtin = editing
-            .and_then(|id| self.source(id))
-            .is_some_and(|s| s.cfg.path.is_none());
-        if path.is_empty() && !builtin {
-            self.set_form_message(Some(Err("Specify a file or :memory:.".into())), false);
+        if let Err(error) = self.validate_config(&cfg, cx) {
+            self.set_form_message(Some(Err(error)), false);
             cx.notify();
             return;
         }
-        let cfg = DataSource {
-            id: 0,
-            name,
-            path: if path.is_empty() { None } else { Some(path) },
-            read_only,
-        };
+        // An unchanged password of a saved source is not retyped: nothing to do, it is in the form.
         self.set_form_message(None, true);
         let task = cx
             .background_executor()
@@ -196,7 +338,7 @@ impl Workspace {
         cx.spawn(async move |this, cx| {
             let result = task.await.map(|report| {
                 let mut text = format!(
-                    "Succeeded. SQLite {} · {:.0} ms",
+                    "Succeeded. {} · {:.0} ms",
                     report.version,
                     (report.elapsed.as_secs_f64() * 1000.).max(1.)
                 );
@@ -243,7 +385,7 @@ impl Workspace {
     }
 
     fn ds_dialog(&self, form: &DsForm, cx: &mut Context<Self>) -> AnyElement {
-        let list_row = |id: usize, name: String, selected: bool| {
+        let list_row = |id: usize, name: String, kind: Kind, selected: bool| {
             div()
                 .id(("dsl", id))
                 .h(px(26.))
@@ -254,7 +396,7 @@ impl Workspace {
                 .gap_2()
                 .when(selected, |d| d.bg(rgb(SELECTED)))
                 .when(!selected, |d| d.hover(|s| s.bg(rgb(HOVER))))
-                .child(icon(IconName::Database, 14., DB_ICON))
+                .child(icon(kind_icon(kind), 14., kind_color(kind)))
                 .child(name)
         };
         let mut list = div().flex().flex_col().gap(px(2.)).p_2();
@@ -264,13 +406,19 @@ impl Workspace {
                 list_row(
                     id as usize,
                     source.cfg.name.clone(),
+                    source.cfg.kind,
                     form.editing == Some(id),
                 )
                 .on_click(Self::on_act(cx, Act::EditDataSource(id))),
             );
         }
         if form.editing.is_none() {
-            list = list.child(list_row(usize::MAX, "New data source".into(), true));
+            list = list.child(list_row(
+                usize::MAX,
+                form.name.read(cx).value().to_string(),
+                form.kind,
+                true,
+            ));
         }
         let left = div()
             .w(px(200.))
@@ -288,7 +436,7 @@ impl Workspace {
                     .gap_1()
                     .child(
                         tool_button("dsl-add", IconName::Plus, "New Data Source", false)
-                            .on_click(Self::on_act(cx, Act::NewDataSource)),
+                            .on_click(Self::menu_on_click(cx, |this| this.new_source_menu())),
                     )
                     .child({
                         let removable = form.editing;
@@ -312,75 +460,165 @@ impl Workspace {
                 .child(text.clone()),
             (Some(Err(text)), _) => div()
                 .flex()
+                .flex_1()
+                .min_w_0()
                 .gap_2()
-                .items_center()
+                .items_start()
                 .text_color(rgb(ERROR))
-                .child(icon(IconName::CircleAlert, 14., ERROR))
-                .child(text.clone()),
+                .child(
+                    div()
+                        .pt(px(2.))
+                        .child(icon(IconName::CircleAlert, 14., ERROR)),
+                )
+                .child(div().flex_1().min_w_0().child(text.clone())),
             (None, false) => div(),
         };
-        let right = div()
+
+        let row = |label: &'static str, content: AnyElement| {
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(field_label(label))
+                .child(div().flex_1().min_w_0().child(content))
+        };
+        let hint_row = |text: &'static str| {
+            div().flex().gap_2().child(div().w(px(72.))).child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_xs()
+                    .text_color(rgb(FAINT))
+                    .child(text),
+            )
+        };
+
+        let mut types = div().flex().flex_wrap().gap_1();
+        for kind in Kind::ALL {
+            let selected = form.kind == kind;
+            let locked = form.editing.is_some() && !selected;
+            types = types.child(
+                choice(("ds-kind", kind as usize), kind.label(), selected)
+                    .when(locked, |c| c.opacity(0.4))
+                    .when(form.editing.is_none(), |c| {
+                        c.on_click(cx.listener(move |this, _, window, cx| {
+                            this.set_form_kind(kind, window, cx)
+                        }))
+                    }),
+            );
+        }
+
+        let mut right = div()
             .flex_1()
             .min_w_0()
             .p_4()
             .flex()
             .flex_col()
             .gap_3()
-            .child(div().flex().items_center().gap_2().child(field_label("Name:")).child(div().flex_1().child(Input::new(&form.name))))
-            .child(
-                div().flex().items_center().gap_2().child(field_label("Type:")).child(
-                    div().flex().items_center().gap_2().text_color(rgb(TEXT)).child(icon(IconName::Database, 14., DB_ICON)).child("SQLite"),
-                ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(field_label("File:"))
-                    .child(div().flex_1().child(Input::new(&form.path)))
-                    .child(
-                        tool_button("ds-browse", IconName::FolderOpen, "Choose a database file", false)
-                            .on_click(cx.listener(|this, _, window, cx| this.browse_path(window, cx))),
-                    ),
-            )
-            .child(
-                div().flex().gap_2().child(div().w(px(72.))).child(
-                    Checkbox::new("ds-ro").label("Open file read-only").checked(form.read_only).on_click(
-                        cx.listener(|this, checked: &bool, _, cx| {
+            .child(row("Name:", Input::new(&form.name).into_any_element()))
+            .child(row("Type:", types.into_any_element()));
+
+        if form.kind == Kind::Sqlite {
+            right = right
+                .child(row(
+                    "File:",
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(div().flex_1().child(Input::new(&form.path)))
+                        .child(tool_button("ds-browse", IconName::FolderOpen, "Choose a database file", false).on_click(cx.listener(|this, _, window, cx| this.browse_path(window, cx))))
+                        .into_any_element(),
+                ))
+                .child(hint_row("Type a path, use ~/ for your home folder, or :memory: for a temporary database. A file that does not exist is created when you connect."));
+        } else {
+            right = right
+                .child(row(
+                    "Host:",
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(div().flex_1().child(Input::new(&form.host)))
+                        .child(div().text_color(rgb(MUTED)).child("Port:"))
+                        .child(div().w(px(90.)).child(Input::new(&form.port)))
+                        .into_any_element(),
+                ))
+                .child(row("User:", Input::new(&form.user).into_any_element()))
+                .child(row(
+                    "Password:",
+                    Input::new(&form.password).mask_toggle().into_any_element(),
+                ))
+                .child(row(
+                    match form.kind {
+                        Kind::Redis => "Database:",
+                        Kind::Postgres => "Database:",
+                        _ => "Database:",
+                    },
+                    Input::new(&form.database).into_any_element(),
+                ));
+            if matches!(form.kind, Kind::Mongo | Kind::Redis) {
+                right = right.child(row("URL:", Input::new(&form.url).into_any_element()));
+            }
+            let mut ssl = div().flex().gap_1();
+            for (value, label) in [
+                (Ssl::Disable, "Disable"),
+                (Ssl::Prefer, "Prefer"),
+                (Ssl::Require, "Require"),
+            ] {
+                ssl = ssl.child(
+                    choice(("ds-ssl", value as usize), label, form.ssl == value).on_click(
+                        cx.listener(move |this, _, _, cx| {
                             if let Some(Modal::DataSource(form)) = &mut this.modal {
-                                form.read_only = *checked;
+                                form.ssl = value;
                                 form.test = None;
                             }
                             cx.notify();
                         }),
                     ),
-                ),
-            )
-            .child(
+                );
+            }
+            right = right.child(row("SSL:", ssl.into_any_element())).child(hint_row(match form.kind {
+                Kind::Postgres => "Supports PostgreSQL 9.4 and newer (SCRAM-SHA-256, md5 and trust). Leave Database empty to use the user name.",
+                Kind::MySql | Kind::MariaDb => "Supports MySQL 5.5 – 9.x and MariaDB 10.x – 11.x. Leave Database empty to browse every database.",
+                Kind::Mongo => "Supports MongoDB 4.0 and newer. Authenticates against the admin database. A URL (mongodb:// or mongodb+srv://) overrides host and port.",
+                Kind::Redis => "Supports Redis 5 – 8 and Valkey. Database is the numeric index (0–15). A URL (redis:// or rediss://) overrides host and port.",
+                Kind::Sqlite => "",
+            }));
+        }
+        if form.kind == Kind::Sqlite {
+            right = right.child(
                 div().flex().gap_2().child(div().w(px(72.))).child(
-                    div().flex_1().min_w_0().text_xs().text_color(rgb(FAINT)).child(
-                        "Type a path, use ~/ for your home folder, or :memory: for a temporary database. A file that does not exist is created when you connect.",
-                    ),
+                    Checkbox::new("ds-ro")
+                        .label("Open file read-only")
+                        .checked(form.read_only)
+                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                            if let Some(Modal::DataSource(form)) = &mut this.modal {
+                                form.read_only = *checked;
+                                form.test = None;
+                            }
+                            cx.notify();
+                        })),
                 ),
-            )
-            .child(
-                div()
-                    .mt_2()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .child(
-                        dialog_button("ds-test", "Test Connection", false)
-                            .on_click(cx.listener(|this, _, _, cx| this.test_ds_form(cx))),
-                    )
-                    .child(status),
             );
+        }
+        right = right.child(
+            div()
+                .mt_2()
+                .flex()
+                .items_start()
+                .gap_3()
+                .child(
+                    dialog_button("ds-test", "Test Connection", false)
+                        .on_click(cx.listener(|this, _, _, cx| this.test_ds_form(cx))),
+                )
+                .child(status),
+        );
 
         div()
             .flex()
             .flex_col()
-            .h(px(430.))
+            .h(px(500.))
             .child(
                 div()
                     .h(px(40.))
@@ -452,17 +690,17 @@ impl Workspace {
             return;
         }
         self.close_overlay(window, cx);
-        let sql = format!(
-            "ALTER TABLE {} RENAME TO {}",
-            quote_ident(&old),
-            quote_ident(&new)
-        );
+        let sql = self.source_kind(source).rename_text(&old, &new);
+        let new_id = match old.split_once('.') {
+            Some((schema, _)) => format!("{schema}.{new}"),
+            None => new.clone(),
+        };
         for tab in self
             .tabs
             .iter_mut()
             .filter(|t| t.source == source && t.title == old)
         {
-            tab.title = new.clone();
+            tab.title = new_id.clone();
         }
         self.exec_on_source(source, sql, format!("Renamed \"{old}\" to \"{new}\""), cx);
     }
@@ -597,7 +835,7 @@ impl Workspace {
                 };
                 if matches(&table.name) {
                     hits.push(Hit {
-                        label: table.name.clone(),
+                        label: table.label.clone(),
                         detail: format!("{kind} · {}", source.cfg.name),
                         icon: IconName::Table2,
                         color: TABLE_ICON,

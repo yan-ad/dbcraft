@@ -33,8 +33,9 @@ gpui_kit::assets::icon_assets!(
         Crosshair,
         ChevronsDownUp,
         Unplug,
-        Plug,
-        Link
+        Link,
+        Leaf,
+        Zap
     ]
 );
 

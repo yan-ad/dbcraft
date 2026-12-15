@@ -1,6 +1,6 @@
 use crate::{theme::*, ui::*};
 use dbcraft::{
-    db::{self, DataSource, ObjectKind, Outcome, QueryResult, TableInfo},
+    db::{self, DataSource, Kind, ObjectKind, Outcome, QueryResult, Ssl, TableInfo},
     store::{self, Settings},
 };
 use gpui_kit::{
@@ -13,7 +13,6 @@ use gpui_kit::{
     prelude::*,
     *,
 };
-use rusqlite::Connection;
 use std::{
     cmp::Ordering,
     collections::HashSet,
@@ -46,6 +45,7 @@ pub const HELP_URL: &str = "https://www.sqlite.org/lang.html";
 #[derive(Clone)]
 pub enum Act {
     NewDataSource,
+    NewDataSourceOf(Kind),
     EditDataSource(u64),
     RemoveDataSource(u64),
     ConfirmRemove(u64),
@@ -164,9 +164,18 @@ pub struct Menu {
 
 pub struct DsForm {
     pub editing: Option<u64>,
+    pub kind: Kind,
     pub name: Entity<InputState>,
+    pub host: Entity<InputState>,
+    pub port: Entity<InputState>,
+    pub user: Entity<InputState>,
+    pub password: Entity<InputState>,
+    pub database: Entity<InputState>,
+    pub url: Entity<InputState>,
     pub path: Entity<InputState>,
+    pub ssl: Ssl,
     pub read_only: bool,
+    pub schemas: Vec<String>,
     pub testing: bool,
     pub test: Option<Result<String, String>>,
 }
@@ -176,6 +185,7 @@ pub struct SearchState {
     pub selected: usize,
 }
 
+#[allow(clippy::large_enum_variant)]
 pub enum Modal {
     DataSource(DsForm),
     Search(SearchState),
@@ -281,7 +291,7 @@ pub enum Load {
 
 pub struct Source {
     pub cfg: DataSource,
-    pub conn: Option<Arc<Mutex<Connection>>>,
+    pub conn: Option<Arc<Mutex<db::Conn>>>,
     pub schema: Vec<TableInfo>,
     pub load: Load,
     generation: u64,
@@ -297,6 +307,7 @@ pub struct Workspace {
     pub project: PathBuf,
     pub git_branch: Option<String>,
     pub expanded: HashSet<String>,
+    pub auto_expanded: HashSet<u64>,
     pub selected_node: Option<String>,
     pub selected_source: Option<u64>,
     pub selected_table: Option<(u64, String)>,
@@ -324,16 +335,7 @@ impl Workspace {
         let _ = store::save_sources(&project, &configs);
         let _ = store::save_settings(&project, &settings);
         let next_source_id = configs.iter().map(|c| c.id).max().unwrap_or(0) + 1;
-        let expanded = configs
-            .iter()
-            .flat_map(|c| {
-                [
-                    format!("ds:{}", c.id),
-                    format!("ds:{}/main", c.id),
-                    format!("ds:{}/tables", c.id),
-                ]
-            })
-            .collect();
+        let expanded = configs.iter().map(|c| format!("ds:{}", c.id)).collect();
         let sources = configs
             .into_iter()
             .map(|cfg| Source {
@@ -356,6 +358,7 @@ impl Workspace {
             settings,
             project,
             expanded,
+            auto_expanded: HashSet::new(),
             selected_node: None,
             selected_source: None,
             selected_table: None,
@@ -434,8 +437,8 @@ impl Workspace {
         source.schema.clear();
         let (cfg, generation) = (source.cfg.clone(), source.generation);
         let task = cx.background_executor().spawn(async move {
-            let connection = db::open(&cfg)?;
-            let schema = db::schema(&connection)?;
+            let mut connection = db::open(&cfg)?;
+            let schema = db::schema(&mut connection, &cfg)?;
             Ok::<_, String>((connection, schema))
         });
         cx.spawn(async move |this, cx| {
@@ -454,6 +457,9 @@ impl Workspace {
                         source.conn = Some(Arc::new(Mutex::new(connection)));
                         source.schema = schema;
                         source.load = Load::Ready;
+                        if this.auto_expanded.insert(id) {
+                            this.expand_source_defaults(id);
+                        }
                     }
                     Err(error) => {
                         source.load = Load::Failed(error.clone());
@@ -484,9 +490,12 @@ impl Workspace {
             self.connect(id, cx);
             return;
         };
+        let Some(cfg) = self.source(id).map(|s| s.cfg.clone()) else {
+            return;
+        };
         let task = cx.background_executor().spawn(async move {
-            let guard = connection.lock().unwrap_or_else(|e| e.into_inner());
-            db::schema(&guard)
+            let mut guard = connection.lock().unwrap_or_else(|e| e.into_inner());
+            db::schema(&mut guard, &cfg)
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -516,13 +525,7 @@ impl Workspace {
             load: Load::Loading,
             generation: 0,
         });
-        for key in [
-            format!("ds:{id}"),
-            format!("ds:{id}/main"),
-            format!("ds:{id}/tables"),
-        ] {
-            self.expanded.insert(key);
-        }
+        self.expanded.insert(format!("ds:{id}"));
         self.save_sources(cx);
         self.connect(id, cx);
     }
@@ -623,7 +626,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let Some(source) = source.or_else(|| self.current_source()) else {
-            self.open_ds_form(None, window, cx);
+            self.open_ds_form(None, Kind::Postgres, window, cx);
             return;
         };
         self.console_count += 1;
@@ -632,11 +635,12 @@ impl Workspace {
             n => format!("console_{}", n - 1),
         };
         let run = sql.is_some();
+        let kind = self.source_kind(source);
         let id = self.push_tab(
             title,
             TabKind::Console,
             source,
-            sql.unwrap_or(""),
+            sql.unwrap_or(kind.console_hint()),
             window,
             cx,
         );
@@ -660,11 +664,12 @@ impl Workspace {
             self.activate(index, cx);
             return;
         }
+        let kind = self.source_kind(source);
         let id = self.push_tab(
             name.to_owned(),
             TabKind::Table,
             source,
-            &format!("SELECT *\nFROM \"{name}\";"),
+            &kind.browse(name, self.settings.row_limit + 1),
             window,
             cx,
         );
@@ -770,9 +775,9 @@ impl Workspace {
         let task = {
             let sql = sql.clone();
             cx.background_executor().spawn(async move {
-                let guard = conn.lock().unwrap_or_else(|e| e.into_inner());
-                let result = db::run(&guard, &sql, limits, manual);
-                (result, db::in_transaction(&guard))
+                let mut guard = conn.lock().unwrap_or_else(|e| e.into_inner());
+                let result = db::run(&mut guard, &sql, limits, manual);
+                (result, db::in_transaction(&mut guard))
             })
         };
         cx.spawn(async move |this, cx| {
@@ -844,9 +849,9 @@ impl Workspace {
             return;
         };
         let task = cx.background_executor().spawn(async move {
-            let guard = conn.lock().unwrap_or_else(|e| e.into_inner());
-            let result = db::finish_transaction(&guard, commit);
-            (result, db::in_transaction(&guard))
+            let mut guard = conn.lock().unwrap_or_else(|e| e.into_inner());
+            let result = db::finish_transaction(&mut guard, commit);
+            (result, db::in_transaction(&mut guard))
         });
         cx.spawn(async move |this, cx| {
             let (result, in_tx) = task.await;
@@ -872,6 +877,26 @@ impl Workspace {
         .detach();
     }
 
+    /// Opens the schema folders a user would expect to see first (all of them when there are
+    /// at most two, otherwise only the first).
+    pub fn expand_source_defaults(&mut self, id: u64) {
+        let Some(source) = self.source(id) else {
+            return;
+        };
+        let mut schemas: Vec<String> = Vec::new();
+        for table in source.schema.iter().filter(|t| !t.system) {
+            if !schemas.contains(&table.schema) {
+                schemas.push(table.schema.clone());
+            }
+        }
+        schemas.truncate(if schemas.len() <= 2 { 2 } else { 1 });
+        for schema in schemas {
+            let keys = schema_keys(id, &schema);
+            self.expanded.insert(keys[0].clone());
+            self.expanded.insert(keys[1].clone());
+        }
+    }
+
     pub fn disconnect(&mut self, id: u64, cx: &mut Context<Self>) {
         let Some(source) = self.sources.iter_mut().find(|s| s.cfg.id == id) else {
             return;
@@ -887,7 +912,45 @@ impl Workspace {
         self.notify(format!("Data source \"{name}\" deactivated"), false, cx);
     }
 
+    /// Namespace shown next to the data source of a tab: the table's schema, else the default one.
+    pub fn tab_schema(&self, tab: &QueryTab) -> String {
+        let Some(source) = self.source(tab.source) else {
+            return String::new();
+        };
+        if let Some(table) = source
+            .schema
+            .iter()
+            .find(|t| t.name == tab.title.trim_end_matches(" [DDL]"))
+        {
+            return table.schema.clone();
+        }
+        match source.cfg.kind {
+            Kind::Sqlite => "main".into(),
+            Kind::Redis => {
+                let db = source.cfg.database.trim_start_matches("db");
+                format!("db{}", if db.is_empty() { "0" } else { db })
+            }
+            _ if !source.cfg.database.is_empty() => source.cfg.database.clone(),
+            _ => source
+                .cfg
+                .schemas
+                .first()
+                .cloned()
+                .or_else(|| source.schema.first().map(|t| t.schema.clone()))
+                .unwrap_or_default(),
+        }
+    }
+
+    pub fn source_kind(&self, id: u64) -> Kind {
+        self.source(id).map_or(Kind::Sqlite, |s| s.cfg.kind)
+    }
+
     pub fn object_kind_word(&self, source: u64, name: &str) -> &'static str {
+        match self.source_kind(source) {
+            Kind::Mongo => return "collection",
+            Kind::Redis => return "key",
+            _ => {}
+        }
         match self
             .source(source)
             .and_then(|s| s.schema.iter().find(|t| t.name == name))
@@ -912,8 +975,8 @@ impl Workspace {
         };
         let limits = self.settings.limits();
         let task = cx.background_executor().spawn(async move {
-            let guard = conn.lock().unwrap_or_else(|e| e.into_inner());
-            db::run(&guard, &sql, limits, false).map(|_| ())
+            let mut guard = conn.lock().unwrap_or_else(|e| e.into_inner());
+            db::run(&mut guard, &sql, limits, false).map(|_| ())
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -933,13 +996,9 @@ impl Workspace {
         let mut keys = Vec::new();
         for source in &self.sources {
             let id = source.cfg.id;
-            keys.extend([
-                format!("ds:{id}"),
-                format!("ds:{id}/main"),
-                format!("ds:{id}/tables"),
-                format!("ds:{id}/views"),
-            ]);
+            keys.push(format!("ds:{id}"));
             for table in &source.schema {
+                keys.extend(schema_keys(id, &table.schema));
                 let key = format!("t:{id}:{}", table.name);
                 keys.extend(
                     ["columns", "keys", "indexes", "fks"].map(|folder| format!("{key}/{folder}")),
@@ -966,19 +1025,15 @@ impl Workspace {
             self.selected_node = Some(format!("ds:{source}"));
             return;
         };
-        let folder = if kind == ObjectKind::View {
-            "views"
-        } else {
-            "tables"
-        };
         self.show_explorer = true;
-        for key in [
-            format!("ds:{source}"),
-            format!("ds:{source}/main"),
-            format!("ds:{source}/{folder}"),
-        ] {
-            self.expanded.insert(key);
-        }
+        let schema = self
+            .source(source)
+            .and_then(|s| s.schema.iter().find(|t| t.name == name))
+            .map(|t| t.schema.clone())
+            .unwrap_or_default();
+        let _ = kind;
+        self.expanded.insert(format!("ds:{source}"));
+        self.expanded.extend(schema_keys(source, &schema));
         self.select(format!("t:{source}:{name}"), source, Some(name));
     }
 
@@ -1076,9 +1131,18 @@ impl Workspace {
         ]
     }
 
+    pub fn new_source_menu(&self) -> Vec<MenuItem> {
+        Kind::ALL
+            .into_iter()
+            .map(|kind| {
+                MenuItem::new(kind.label(), Act::NewDataSourceOf(kind)).icon(kind_icon(kind))
+            })
+            .collect()
+    }
+
     pub fn add_menu(&self) -> Vec<MenuItem> {
         vec![
-            MenuItem::new("Data Source…", Act::NewDataSource).icon(IconName::Database),
+            MenuItem::sub("Data Source", self.new_source_menu()).icon(IconName::Database),
             MenuItem::new("Query Console", Act::NewConsole(None))
                 .key("⌘T")
                 .icon(IconName::SquareTerminal),
@@ -1112,7 +1176,7 @@ impl Workspace {
                     MenuItem::new("Query Console", Act::NewConsole(Some(id)))
                         .key("⇧⌘L")
                         .icon(IconName::SquareTerminal),
-                    MenuItem::new("Data Source…", Act::NewDataSource).icon(IconName::Database),
+                    MenuItem::sub("Data Source", self.new_source_menu()).icon(IconName::Database),
                 ],
             )
             .icon(IconName::Plus),
@@ -1249,8 +1313,9 @@ impl Workspace {
     pub fn do_act(&mut self, act: Act, window: &mut Window, cx: &mut Context<Self>) {
         self.menu = None;
         match act {
-            Act::NewDataSource => self.open_ds_form(None, window, cx),
-            Act::EditDataSource(id) => self.open_ds_form(Some(id), window, cx),
+            Act::NewDataSource => self.open_ds_form(None, Kind::Postgres, window, cx),
+            Act::NewDataSourceOf(kind) => self.open_ds_form(None, kind, window, cx),
+            Act::EditDataSource(id) => self.open_ds_form(Some(id), Kind::Postgres, window, cx),
             Act::RemoveDataSource(id) => {
                 if let Some(name) = self.source(id).map(|s| s.cfg.name.clone()) {
                     self.modal = Some(Modal::Confirm {
@@ -1275,13 +1340,8 @@ impl Workspace {
             }
             Act::RevealSource(id) => {
                 self.show_explorer = true;
-                for key in [
-                    format!("ds:{id}"),
-                    format!("ds:{id}/main"),
-                    format!("ds:{id}/tables"),
-                ] {
-                    self.expanded.insert(key);
-                }
+                self.expanded.insert(format!("ds:{id}"));
+                self.expand_source_defaults(id);
                 self.select(format!("ds:{id}"), id, None);
             }
             Act::NewConsole(source) => self.new_console(source, None, window, cx),
@@ -1400,7 +1460,7 @@ impl Workspace {
             },
             Act::OpenProperties => {
                 if let Some(id) = self.current_source() {
-                    self.open_ds_form(Some(id), window, cx);
+                    self.open_ds_form(Some(id), Kind::Postgres, window, cx);
                 }
             }
             Act::ExpandAll => {
@@ -1432,13 +1492,9 @@ impl Workspace {
             }
             Act::ConfirmDrop(source, name) => {
                 self.close_overlay(window, cx);
-                let kind = self.object_kind_word(source, &name).to_uppercase();
-                self.exec_on_source(
-                    source,
-                    format!("DROP {kind} {}", quote_ident(&name)),
-                    format!("Dropped \"{name}\""),
-                    cx,
-                );
+                let is_view = self.object_kind_word(source, &name) == "view";
+                let text = self.source_kind(source).drop_text(&name, is_view);
+                self.exec_on_source(source, text, format!("Dropped \"{name}\""), cx);
             }
             Act::Quit => cx.quit(),
         }
@@ -1821,7 +1877,7 @@ impl Workspace {
         tree: Stateful<Div>,
         key: String,
         depth: usize,
-        label: &'static str,
+        label: impl Into<SharedString>,
         count: Option<usize>,
         (glyph, color): (IconName, u32),
         (source, table): (u64, Option<String>),
@@ -1868,14 +1924,14 @@ impl Workspace {
         let key = format!("ds:{id}");
         let color = match source.load {
             Load::Loading | Load::Inactive => FAINT,
-            Load::Ready => DB_ICON,
+            Load::Ready => kind_color(source.cfg.kind),
             Load::Failed(_) => ERROR,
         };
         let mut row = tree_row(
             SharedString::from(key.clone()),
             0,
             Some(open(&key)),
-            icon(IconName::Database, 15., color),
+            icon(kind_icon(source.cfg.kind), 15., color),
             source.cfg.name.clone(),
             self.selected_node.as_deref() == Some(key.as_str()),
         );
@@ -1924,55 +1980,82 @@ impl Workspace {
         }
 
         let show = |t: &&TableInfo| self.settings.show_system_tables || !t.system;
-        let tables: Vec<&TableInfo> = source
-            .schema
-            .iter()
-            .filter(|t| t.kind == ObjectKind::Table)
-            .filter(show)
-            .collect();
-        let views: Vec<&TableInfo> = source
-            .schema
-            .iter()
-            .filter(|t| t.kind == ObjectKind::View)
-            .filter(show)
-            .collect();
-
-        let main = format!("ds:{id}/main");
-        tree = self.folder_row(
-            tree,
-            main.clone(),
-            1,
-            "main",
-            None,
-            (IconName::Layers, MUTED),
-            (id, None),
-            cx,
-        );
-        if !open(&main) {
-            return tree;
-        }
-        for (folder_key, label, items) in [
-            (format!("ds:{id}/tables"), "tables", tables),
-            (format!("ds:{id}/views"), "views", views),
-        ] {
-            if label == "views" && items.is_empty() {
-                continue;
+        let kind = source.cfg.kind;
+        let mut schemas: Vec<String> = Vec::new();
+        for table in source.schema.iter().filter(show) {
+            if !schemas.contains(&table.schema) {
+                schemas.push(table.schema.clone());
             }
+        }
+        // Namespaces that exist but are empty still deserve a folder.
+        let configured: Vec<String> = match kind {
+            Kind::Sqlite => vec!["main".into()],
+            Kind::Redis => {
+                let db = source.cfg.database.trim_start_matches("db");
+                vec![format!("db{}", if db.is_empty() { "0" } else { db })]
+            }
+            _ if !source.cfg.schemas.is_empty() => source.cfg.schemas.clone(),
+            _ if !source.cfg.database.is_empty() => vec![source.cfg.database.clone()],
+            _ => Vec::new(),
+        };
+        for schema in configured {
+            if !schemas.contains(&schema) {
+                schemas.push(schema);
+            }
+        }
+        for schema in schemas {
+            let [schema_key, tables_key, views_key] = schema_keys(id, &schema);
             tree = self.folder_row(
                 tree,
-                folder_key.clone(),
-                2,
-                label,
-                Some(items.len()),
-                (IconName::Folder, DB_ICON),
+                schema_key.clone(),
+                1,
+                schema.clone(),
+                None,
+                (IconName::Layers, MUTED),
                 (id, None),
                 cx,
             );
-            if !open(&folder_key) {
+            if !open(&schema_key) {
                 continue;
             }
-            for table in items {
-                tree = self.table_rows(id, table, tree, cx);
+            let in_schema = |t: &&TableInfo| t.schema == schema;
+            let tables: Vec<&TableInfo> = source
+                .schema
+                .iter()
+                .filter(|t| t.kind == ObjectKind::Table)
+                .filter(show)
+                .filter(in_schema)
+                .collect();
+            let views: Vec<&TableInfo> = source
+                .schema
+                .iter()
+                .filter(|t| t.kind == ObjectKind::View)
+                .filter(show)
+                .filter(in_schema)
+                .collect();
+            for (folder_key, label, items) in [
+                (tables_key, kind.object_word(), tables),
+                (views_key, "views", views),
+            ] {
+                if label == "views" && items.is_empty() {
+                    continue;
+                }
+                tree = self.folder_row(
+                    tree,
+                    folder_key.clone(),
+                    2,
+                    label,
+                    Some(items.len()),
+                    (IconName::Folder, DB_ICON),
+                    (id, None),
+                    cx,
+                );
+                if !open(&folder_key) {
+                    continue;
+                }
+                for table in items {
+                    tree = self.table_rows(id, table, tree, cx);
+                }
             }
         }
         tree
@@ -1993,16 +2076,19 @@ impl Workspace {
             IconName::Table2
         };
         let (click_name, menu_name) = (name.clone(), name.clone());
+        let mut row = tree_row(
+            SharedString::from(key.clone()),
+            3,
+            Some(self.expanded.contains(&key)),
+            icon(glyph, 14., TABLE_ICON),
+            table.label.clone(),
+            self.selected_node.as_deref() == Some(key.as_str()),
+        );
+        if !table.note.is_empty() {
+            row = row.child(hint(table.note.clone()));
+        }
         tree = tree.child(
-            tree_row(
-                SharedString::from(key.clone()),
-                3,
-                Some(self.expanded.contains(&key)),
-                icon(glyph, 14., TABLE_ICON),
-                name.clone(),
-                self.selected_node.as_deref() == Some(key.as_str()),
-            )
-            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+            row.on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 let key = format!("t:{id}:{click_name}");
                 this.select(key.clone(), id, Some(click_name.clone()));
                 if event.click_count() >= 2 {
@@ -2111,11 +2197,7 @@ impl Workspace {
             );
             if open("keys") {
                 for index in &table.keys {
-                    let color = if index.name == "PRIMARY" {
-                        KEY_ICON
-                    } else {
-                        MUTED
-                    };
+                    let color = if index.primary { KEY_ICON } else { MUTED };
                     tree = leaf(
                         tree,
                         format!("{key}/keys/{}", index.name),
@@ -2454,7 +2536,7 @@ impl Workspace {
             .items_center()
             .gap_1()
             .child(run)
-            .when(runnable, |d| {
+            .when(runnable && self.source_kind(tab.source).is_sql(), |d| {
                 d.child(separator())
                     .child(
                         chip("tx-mode")
@@ -2482,9 +2564,16 @@ impl Workspace {
             .child(
                 chip("source-picker")
                     .text_xs()
-                    .child(icon(IconName::Database, 13., DB_ICON))
+                    .child(icon(
+                        kind_icon(self.source_kind(tab.source)),
+                        13.,
+                        kind_color(self.source_kind(tab.source)),
+                    ))
                     .child(if runnable {
-                        format!("{source_name}.main")
+                        match self.tab_schema(tab) {
+                            schema if schema.is_empty() => source_name.to_string(),
+                            schema => format!("{source_name}.{schema}"),
+                        }
                     } else {
                         format!("{source_name} (DDL, read-only)")
                     })
@@ -2819,9 +2908,14 @@ impl Workspace {
                 .unwrap_or_default();
             crumbs = crumbs
                 .child(icon(IconName::ChevronRight, 11., FAINT))
-                .child(source)
-                .child(icon(IconName::ChevronRight, 11., FAINT))
-                .child("main")
+                .child(source);
+            let schema = self.tab_schema(tab);
+            if !schema.is_empty() {
+                crumbs = crumbs
+                    .child(icon(IconName::ChevronRight, 11., FAINT))
+                    .child(schema);
+            }
+            crumbs = crumbs
                 .child(icon(IconName::ChevronRight, 11., FAINT))
                 .child(tab.file_name());
         }
@@ -2852,7 +2946,10 @@ impl Workspace {
                     .items_center()
                     .gap_4()
                     .child(detail)
-                    .child("SQLite")
+                    .child(
+                        tab.map(|t| self.source_kind(t.source).label())
+                            .unwrap_or("SQLite"),
+                    )
                     .child("UTF-8")
                     .child(
                         div()
@@ -3003,6 +3100,11 @@ fn tab_icon_color(kind: TabKind) -> u32 {
     }
 }
 
-pub fn quote_ident(name: &str) -> String {
-    format!("\"{}\"", name.replace('"', "\"\""))
+/// Tree keys of a schema folder, its `tables` folder and its `views` folder.
+pub fn schema_keys(id: u64, schema: &str) -> [String; 3] {
+    [
+        format!("ds:{id}/s:{schema}"),
+        format!("ds:{id}/s:{schema}/tables"),
+        format!("ds:{id}/s:{schema}/views"),
+    ]
 }
