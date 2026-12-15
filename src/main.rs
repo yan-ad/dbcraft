@@ -39,10 +39,24 @@ gpui_kit::assets::icon_assets!(
     ]
 );
 
+/// Full-colour engine logos, drawn as images rather than tinted icons.
+fn brand_logo(path: &str) -> Option<&'static [u8]> {
+    Some(match path {
+        "brand/postgres.svg" => include_bytes!("../assets/brand/postgres.svg"),
+        "brand/mysql.svg" => include_bytes!("../assets/brand/mysql.svg"),
+        "brand/mongodb.svg" => include_bytes!("../assets/brand/mongodb.svg"),
+        "brand/redis.svg" => include_bytes!("../assets/brand/redis.svg"),
+        _ => return None,
+    })
+}
+
 struct AppAssets;
 
 impl AssetSource for AppAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        if let Some(bytes) = brand_logo(path) {
+            return Ok(Some(Cow::Borrowed(bytes)));
+        }
         if let Some(bytes) = ExtraIcons.load(path)? {
             return Ok(Some(bytes));
         }

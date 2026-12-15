@@ -561,7 +561,7 @@ impl Workspace {
                 .flex()
                 .items_center()
                 .gap_2()
-                .child(icon(kind_icon(form.kind), 15., kind_color(form.kind)))
+                .child(kind_glyph(form.kind, 15., kind_color(form.kind), false))
                 .child(format!("{} (native)", form.kind.label()))
                 .into_any_element(),
         ));
@@ -1051,7 +1051,7 @@ impl Workspace {
                 .gap_2()
                 .when(selected, |d| d.bg(rgb(SELECTED)))
                 .when(!selected, |d| d.hover(|s| s.bg(rgb(HOVER))))
-                .child(icon(kind_icon(kind), 14., kind_color(kind)))
+                .child(kind_glyph(kind, 14., kind_color(kind), false))
                 .child(name)
         };
         let mut list = div().flex().flex_col().gap(px(2.)).px_2().pb_2();
@@ -2094,27 +2094,29 @@ impl Workspace {
             } else {
                 div().text_color(rgb(FAINT)).child(item.shortcut)
             };
-            let mut row = div()
-                .id((if root { "menu-item" } else { "submenu-item" }, index))
-                .h(px(26.))
-                .mx(px(4.))
-                .px_2()
-                .rounded(px(5.))
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(div().w(px(14.)).flex_shrink_0().children(
-                    (item.checked == Some(true)).then(|| icon(IconName::Check, 13., TEXT)),
-                ))
-                .child(
-                    div()
-                        .w(px(16.))
-                        .flex_shrink_0()
-                        .children(item.icon.map(|glyph| icon(glyph, 14., MUTED))),
-                )
-                .child(div().flex_1().whitespace_nowrap().child(item.label.clone()))
-                .child(tail)
-                .when(root && open_sub == Some(index), |d| d.bg(rgb(SELECTED)));
+            let mut row =
+                div()
+                    .id((if root { "menu-item" } else { "submenu-item" }, index))
+                    .h(px(26.))
+                    .mx(px(4.))
+                    .px_2()
+                    .rounded(px(5.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().w(px(14.)).flex_shrink_0().children(
+                        (item.checked == Some(true)).then(|| icon(IconName::Check, 13., TEXT)),
+                    ))
+                    .child(div().w(px(16.)).flex_shrink_0().children(
+                        match (item.engine, item.icon) {
+                            (Some(kind), _) => Some(kind_glyph(kind, 14., MUTED, false)),
+                            (None, Some(glyph)) => Some(icon(glyph, 14., MUTED).into_any_element()),
+                            _ => None,
+                        },
+                    ))
+                    .child(div().flex_1().whitespace_nowrap().child(item.label.clone()))
+                    .child(tail)
+                    .when(root && open_sub == Some(index), |d| d.bg(rgb(SELECTED)));
             if root {
                 row = row.on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                     if !*hovered {

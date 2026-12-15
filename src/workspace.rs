@@ -104,6 +104,7 @@ pub struct MenuItem {
     pub shortcut: &'static str,
     pub checked: Option<bool>,
     pub icon: Option<IconName>,
+    pub engine: Option<Kind>,
     pub separator: bool,
     pub children: Vec<MenuItem>,
 }
@@ -116,6 +117,7 @@ impl MenuItem {
             shortcut: "",
             checked: None,
             icon: None,
+            engine: None,
             separator: false,
             children: Vec::new(),
         }
@@ -127,6 +129,7 @@ impl MenuItem {
             shortcut: "",
             checked: None,
             icon: None,
+            engine: None,
             separator: false,
             children: Vec::new(),
         }
@@ -1190,7 +1193,10 @@ impl Workspace {
         Kind::ALL
             .into_iter()
             .map(|kind| {
-                MenuItem::new(kind.label(), Act::NewDataSourceOf(kind)).icon(kind_icon(kind))
+                let mut item =
+                    MenuItem::new(kind.label(), Act::NewDataSourceOf(kind)).icon(kind_icon(kind));
+                item.engine = Some(kind);
+                item
             })
             .collect()
     }
@@ -1996,7 +2002,12 @@ impl Workspace {
             SharedString::from(key.clone()),
             0,
             Some(open(&key)),
-            icon(kind_icon(source.cfg.kind), 15., color),
+            kind_glyph(
+                source.cfg.kind,
+                15.,
+                color,
+                !matches!(source.load, Load::Ready),
+            ),
             source.cfg.name.clone(),
             self.selected_node.as_deref() == Some(key.as_str()),
         );
@@ -2687,10 +2698,11 @@ impl Workspace {
             .child(
                 chip("source-picker")
                     .text_xs()
-                    .child(icon(
-                        kind_icon(self.source_kind(tab.source)),
+                    .child(kind_glyph(
+                        self.source_kind(tab.source),
                         13.,
                         kind_color(self.source_kind(tab.source)),
+                        false,
                     ))
                     .child(if runnable {
                         match self.tab_schema(tab) {

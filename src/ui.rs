@@ -94,7 +94,7 @@ pub fn tree_row(
     id: impl Into<ElementId>,
     depth: usize,
     expanded: Option<bool>,
-    glyph: Icon,
+    glyph: impl IntoElement,
     label: impl Into<SharedString>,
     selected: bool,
 ) -> Stateful<Div> {
@@ -263,5 +263,27 @@ pub fn kind_color(kind: dbcraft::db::Kind) -> u32 {
         Kind::MariaDb => 0xc99a5b,
         Kind::Mongo => 0x56b36b,
         Kind::Redis => 0xe0584d,
+    }
+}
+
+/// The engine's logo where it has one (PostgreSQL, MySQL, MongoDB, Redis), else a tinted
+/// database icon. `dim` fades it for sources that are not connected.
+pub fn kind_glyph(kind: dbcraft::db::Kind, size: f32, color: u32, dim: bool) -> AnyElement {
+    use dbcraft::db::Kind;
+    let logo = match kind {
+        Kind::Postgres => Some("brand/postgres.svg"),
+        Kind::MySql => Some("brand/mysql.svg"),
+        Kind::Mongo => Some("brand/mongodb.svg"),
+        Kind::Redis => Some("brand/redis.svg"),
+        Kind::Sqlite | Kind::MariaDb => None,
+    };
+    match logo {
+        Some(path) => div()
+            .size(px(size))
+            .flex_shrink_0()
+            .when(dim, |d| d.opacity(0.65))
+            .child(img(path).size(px(size)))
+            .into_any_element(),
+        None => icon(kind_icon(kind), size, color).into_any_element(),
     }
 }
