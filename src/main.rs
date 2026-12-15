@@ -35,7 +35,10 @@ gpui_kit::assets::icon_assets!(
         Unplug,
         Link,
         Leaf,
-        Zap
+        Zap,
+        ChevronLeft,
+        Undo2,
+        Check
     ]
 );
 

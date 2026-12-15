@@ -8,14 +8,14 @@ use gpui_kit::{
     component::tooltip::Tooltip,
     component::{
         Icon,
-        input::{Editor, EditorState, InputState},
+        input::{Editor, EditorState, Input, InputEvent, InputState},
     },
     prelude::*,
     *,
 };
 use std::{
     cmp::Ordering,
-    collections::HashSet,
+    collections::{BTreeMap, BTreeSet, HashSet},
     path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
@@ -276,7 +276,23 @@ pub struct LogLine {
     pub message: String,
 }
 
+/// State of the DataGrip-style table editor of a table tab (SQL engines only).
+pub struct TableData {
+    pub table: String,
+    pub filter: Entity<InputState>,
+    pub order: Entity<InputState>,
+    pub cell: Entity<InputState>,
+    pub page: usize,
+    /// Edited cells by (row, column); rows past the loaded ones are `added`.
+    pub edits: BTreeMap<(usize, usize), String>,
+    pub deleted: BTreeSet<usize>,
+    pub added: Vec<Vec<String>>,
+    pub editing: Option<(usize, usize)>,
+    pub error: Option<String>,
+}
+
 pub struct QueryTab {
+    pub data: Option<TableData>,
     pub id: usize,
     pub title: String,
     pub kind: TabKind,
@@ -645,6 +661,7 @@ impl Workspace {
         let id = self.next_tab_id;
         self.next_tab_id += 1;
         self.tabs.push(QueryTab {
+            data: None,
             id,
             title,
             kind,
@@ -721,7 +738,421 @@ impl Workspace {
             window,
             cx,
         );
+        if kind.is_sql() {
+            let make = |window: &mut Window, cx: &mut Context<Self>, hint: &str, commit: bool| {
+                let input = cx.new(|cx| InputState::new(window, cx).placeholder(hint.to_owned()));
+                cx.subscribe_in(
+                    &input,
+                    window,
+                    move |this, _, event: &InputEvent, window, cx| {
+                        if let InputEvent::PressEnter { .. } = event {
+                            if commit {
+                                this.commit_cell(id, cx);
+                            } else {
+                                this.reload_table(id, true, cx);
+                            }
+                            let _ = window;
+                        }
+                    },
+                )
+                .detach();
+                input
+            };
+            let data = TableData {
+                table: name.to_owned(),
+                filter: make(window, cx, "WHERE  e.g. id > 10 AND plan = 'pro'", false),
+                order: make(window, cx, "ORDER BY  e.g. created_at DESC", false),
+                cell: make(window, cx, "", true),
+                page: 0,
+                edits: BTreeMap::new(),
+                deleted: BTreeSet::new(),
+                added: Vec::new(),
+                editing: None,
+                error: None,
+            };
+            if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
+                tab.data = Some(data);
+            }
+        }
         self.run_tab(id, cx);
+    }
+
+    /// The SELECT behind a table tab: filter, order and page applied.
+    fn table_sql(&self, tab: &QueryTab, cx: &App) -> Option<String> {
+        let data = tab.data.as_ref()?;
+        let kind = self.source_kind(tab.source);
+        let value = |input: &Entity<InputState>| input.read(cx).value().trim().to_owned();
+        let (filter, order) = (value(&data.filter), value(&data.order));
+        let limit = self.settings.row_limit;
+        let mut sql = format!("SELECT *\nFROM {}", kind.quote_path(&data.table));
+        if !filter.is_empty() {
+            let filter = filter
+                .trim_start_matches("WHERE ")
+                .trim_start_matches("where ");
+            sql.push_str(&format!("\nWHERE {filter}"));
+        }
+        if !order.is_empty() {
+            let order = order
+                .trim_start_matches("ORDER BY ")
+                .trim_start_matches("order by ");
+            sql.push_str(&format!("\nORDER BY {order}"));
+        }
+        sql.push_str(&format!(
+            "\nLIMIT {} OFFSET {}",
+            limit + 1,
+            data.page * limit
+        ));
+        Some(sql)
+    }
+
+    /// Runs the table query again (optionally from the first page), dropping pending edits.
+    pub fn reload_table(&mut self, id: usize, first_page: bool, cx: &mut Context<Self>) {
+        if let Some(data) = self
+            .tabs
+            .iter_mut()
+            .find(|t| t.id == id)
+            .and_then(|t| t.data.as_mut())
+        {
+            if first_page {
+                data.page = 0;
+            }
+            data.edits.clear();
+            data.deleted.clear();
+            data.added.clear();
+            data.editing = None;
+        }
+        self.run_tab(id, cx);
+    }
+
+    fn active_data(&mut self) -> Option<(&mut QueryTab, usize)> {
+        let tab = self.tabs.get_mut(self.active)?;
+        tab.data.as_ref()?;
+        let id = tab.id;
+        Some((tab, id))
+    }
+
+    /// Current value of a cell: the pending edit, else what was loaded.
+    fn cell_value(tab: &QueryTab, row: usize, column: usize) -> String {
+        let Some(data) = &tab.data else {
+            return String::new();
+        };
+        if let Some(value) = data.edits.get(&(row, column)) {
+            return value.clone();
+        }
+        let loaded = tab.result.as_ref().map_or(0, |r| r.rows.len());
+        if row < loaded {
+            tab.result
+                .as_ref()
+                .map(|r| r.rows[row][column].clone())
+                .unwrap_or_default()
+        } else {
+            data.added
+                .get(row - loaded)
+                .and_then(|r| r.get(column))
+                .cloned()
+                .unwrap_or_default()
+        }
+    }
+
+    pub fn start_edit(
+        &mut self,
+        row: usize,
+        column: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let read_only = self
+            .tabs
+            .get(self.active)
+            .and_then(|t| self.source(t.source))
+            .is_some_and(|s| s.cfg.read_only);
+        if read_only {
+            self.notify("This data source is read-only.", true, cx);
+            return;
+        }
+        if let Some((tab, id)) = self.active_data() {
+            let value = Self::cell_value(tab, row, column);
+            let value = if value == "NULL" {
+                String::new()
+            } else {
+                value
+            };
+            let Some(data) = tab.data.as_mut() else {
+                return;
+            };
+            let cell = data.cell.clone();
+            let previous = data.editing.replace((row, column));
+            let _ = previous;
+            cell.update(cx, |input, cx| input.set_value(value, window, cx));
+            cell.read(cx).focus_handle(cx).focus(window, cx);
+            let _ = id;
+        }
+        cx.notify();
+    }
+
+    pub fn commit_cell(&mut self, id: usize, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) else {
+            return;
+        };
+        let loaded = tab.result.as_ref().map_or(0, |r| r.rows.len());
+        let Some(data) = tab.data.as_mut() else {
+            return;
+        };
+        let Some((row, column)) = data.editing.take() else {
+            return;
+        };
+        let text = data.cell.read(cx).value().to_string();
+        if row >= loaded {
+            if let Some(cell) = data
+                .added
+                .get_mut(row - loaded)
+                .and_then(|r| r.get_mut(column))
+            {
+                *cell = text;
+            }
+        } else {
+            let original = tab
+                .result
+                .as_ref()
+                .map(|r| r.rows[row][column].clone())
+                .unwrap_or_default();
+            let data = tab.data.as_mut().unwrap();
+            if text == original || (original == "NULL" && text.is_empty()) {
+                data.edits.remove(&(row, column));
+            } else {
+                data.edits.insert((row, column), text);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn cancel_edit(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some((tab, _)) = self.active_data() else {
+            return false;
+        };
+        let editing = tab.data.as_mut().and_then(|d| d.editing.take()).is_some();
+        if editing {
+            cx.notify();
+        }
+        editing
+    }
+
+    pub fn add_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((tab, _)) = self.active_data() else {
+            return;
+        };
+        let Some(columns) = tab.result.as_ref().map(|r| r.columns.len()) else {
+            return;
+        };
+        let loaded = tab.result.as_ref().map_or(0, |r| r.rows.len());
+        let Some(data) = tab.data.as_mut() else {
+            return;
+        };
+        data.added.push(vec![String::new(); columns]);
+        let row = loaded + data.added.len() - 1;
+        tab.selected_row = Some(row);
+        self.start_edit(row, 0, window, cx);
+    }
+
+    pub fn delete_selected(&mut self, cx: &mut Context<Self>) {
+        let Some((tab, _)) = self.active_data() else {
+            return;
+        };
+        let Some(row) = tab.selected_row else { return };
+        let loaded = tab.result.as_ref().map_or(0, |r| r.rows.len());
+        let Some(data) = tab.data.as_mut() else {
+            return;
+        };
+        if row >= loaded {
+            data.added.remove(row - loaded);
+            tab.selected_row = None;
+        } else if !data.deleted.remove(&row) {
+            data.deleted.insert(row);
+        }
+        cx.notify();
+    }
+
+    pub fn revert_edits(&mut self, cx: &mut Context<Self>) {
+        if let Some((_, id)) = self.active_data() {
+            if let Some(data) = self
+                .tabs
+                .iter_mut()
+                .find(|t| t.id == id)
+                .and_then(|t| t.data.as_mut())
+            {
+                data.edits.clear();
+                data.deleted.clear();
+                data.added.clear();
+                data.editing = None;
+            }
+            cx.notify();
+        }
+    }
+
+    /// Turns the pending changes into UPDATE / INSERT / DELETE statements keyed by the
+    /// primary key.
+    fn change_statements(&self, tab: &QueryTab) -> Result<Vec<String>, String> {
+        let data = tab.data.as_ref().ok_or("Not a table tab.")?;
+        let result = tab.result.as_ref().ok_or("Nothing is loaded.")?;
+        let kind = self.source_kind(tab.source);
+        let info = self
+            .source(tab.source)
+            .and_then(|s| s.schema.iter().find(|t| t.name == data.table))
+            .ok_or("The table is not in the introspected schema; refresh the data source.")?;
+        let key_columns: Vec<usize> = result
+            .columns
+            .iter()
+            .enumerate()
+            .filter(|(_, name)| {
+                info.columns
+                    .iter()
+                    .any(|c| c.primary_key && &c.name == *name)
+            })
+            .map(|(i, _)| i)
+            .collect();
+        let table = kind.quote_path(&data.table);
+        let literal = |value: &str| {
+            if value == "NULL" {
+                "NULL".to_owned()
+            } else {
+                format!("'{}'", value.replace('\'', "''"))
+            }
+        };
+        let locate = |row: usize| -> Result<String, String> {
+            if key_columns.is_empty() {
+                return Err(
+                    "This table has no primary key, so rows cannot be updated or deleted safely."
+                        .into(),
+                );
+            }
+            Ok(key_columns
+                .iter()
+                .map(|&c| {
+                    let value = &result.rows[row][c];
+                    if value == "NULL" {
+                        format!("{} IS NULL", kind.quote(&result.columns[c]))
+                    } else {
+                        format!("{} = {}", kind.quote(&result.columns[c]), literal(value))
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" AND "))
+        };
+        let mut statements = Vec::new();
+        let mut by_row: BTreeMap<usize, Vec<(usize, &String)>> = BTreeMap::new();
+        for ((row, column), value) in &data.edits {
+            if !data.deleted.contains(row) {
+                by_row.entry(*row).or_default().push((*column, value));
+            }
+        }
+        for (row, changes) in by_row {
+            let sets = changes
+                .iter()
+                .map(|(c, v)| format!("{} = {}", kind.quote(&result.columns[*c]), literal(v)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            statements.push(format!("UPDATE {table} SET {sets} WHERE {}", locate(row)?));
+        }
+        for row in &data.deleted {
+            statements.push(format!("DELETE FROM {table} WHERE {}", locate(*row)?));
+        }
+        for row in &data.added {
+            let given: Vec<(usize, &String)> = row
+                .iter()
+                .enumerate()
+                .filter(|(_, v)| !v.is_empty())
+                .collect();
+            if given.is_empty() {
+                statements.push(match kind {
+                    Kind::MySql | Kind::MariaDb => format!("INSERT INTO {table} () VALUES ()"),
+                    _ => format!("INSERT INTO {table} DEFAULT VALUES"),
+                });
+            } else {
+                let names = given
+                    .iter()
+                    .map(|(c, _)| kind.quote(&result.columns[*c]))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let values = given
+                    .iter()
+                    .map(|(_, v)| literal(v))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                statements.push(format!("INSERT INTO {table} ({names}) VALUES ({values})"));
+            }
+        }
+        Ok(statements)
+    }
+
+    pub fn submit_edits(&mut self, cx: &mut Context<Self>) {
+        self.commit_active_cell(cx);
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
+        let (id, source) = (tab.id, tab.source);
+        let statements = match self.change_statements(tab) {
+            Ok(s) if s.is_empty() => return,
+            Ok(s) => s,
+            Err(error) => {
+                if let Some(data) = self.tabs.get_mut(self.active).and_then(|t| t.data.as_mut()) {
+                    data.error = Some(error);
+                }
+                cx.notify();
+                return;
+            }
+        };
+        let Some(conn) = self.source(source).and_then(|s| s.conn.clone()) else {
+            self.notify("This data source is not connected.", true, cx);
+            return;
+        };
+        let manual = tab.manual_tx;
+        let limits = self.settings.limits();
+        let total = statements.len();
+        let task = cx.background_executor().spawn(async move {
+            let mut guard = conn.lock().unwrap_or_else(|e| e.into_inner());
+            for (index, sql) in statements.iter().enumerate() {
+                if let Err(error) = db::run(&mut guard, sql, limits, manual) {
+                    return Err((index, format!("{error}\nStatement: {sql}")));
+                }
+            }
+            Ok(())
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(()) => {
+                    this.notify(format!("{total} change{} submitted", if total == 1 { "" } else { "s" }), false, cx);
+                    this.reload_table(id, false, cx);
+                }
+                Err((applied, message)) => {
+                    if let Some(data) = this.tabs.iter_mut().find(|t| t.id == id).and_then(|t| t.data.as_mut()) {
+                        data.error = Some(format!(
+                            "{applied} of {total} changes were applied before this failed (reload to see the table): {message}"
+                        ));
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn commit_active_cell(&mut self, cx: &mut Context<Self>) {
+        if let Some(id) = self.tabs.get(self.active).map(|t| t.id) {
+            self.commit_cell(id, cx);
+        }
+    }
+
+    pub fn change_page(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return;
+        };
+        let id = tab.id;
+        let Some(data) = tab.data.as_mut() else {
+            return;
+        };
+        data.page = data.page.saturating_add_signed(delta);
+        self.reload_table(id, false, cx);
     }
 
     pub fn open_ddl(
@@ -806,9 +1237,12 @@ impl Workspace {
             }
         };
         let limits = self.settings.limits();
+        let table_sql = self.table_sql(&self.tabs[index], cx);
         let tab = &mut self.tabs[index];
         let selection = tab.editor.read(cx).selected_value().to_string();
-        let sql = if selection.trim().is_empty() {
+        let sql = if let Some(sql) = table_sql {
+            sql
+        } else if selection.trim().is_empty() {
             tab.editor.read(cx).value().to_string()
         } else {
             selection
@@ -856,6 +1290,9 @@ impl Workspace {
                             tab.result = Some(result);
                             tab.sort = None;
                             tab.view = ResultView::Grid;
+                            if let Some(data) = tab.data.as_mut() {
+                                data.error = None;
+                            }
                         }
                         Ok(Outcome::Done { message, elapsed }) => {
                             tab.log.push(LogLine {
@@ -870,6 +1307,9 @@ impl Workspace {
                             changed_schema = true;
                         }
                         Err(error) => {
+                            if let Some(data) = tab.data.as_mut() {
+                                data.error = Some(error.clone());
+                            }
                             tab.log.push(LogLine {
                                 ok: false,
                                 sql: first_line,
@@ -2840,6 +3280,77 @@ impl Workspace {
             (None, _) => "No result".to_owned(),
         };
         let has_result = tab.result.is_some();
+        let editable = tab.data.is_some() && has_result;
+        let loaded_rows = tab.result.as_ref().map_or(0, |r| r.rows.len());
+        let truncated = tab.result.as_ref().is_some_and(|r| r.truncated);
+        let edit_controls: Vec<AnyElement> = match &tab.data {
+            None => Vec::new(),
+            Some(data) => {
+                let limit = self.settings.row_limit;
+                let first = data.page * limit + 1;
+                let pending = data.edits.len() + data.deleted.len() + data.added.len();
+                let dim = |on: bool| if on { 1.0 } else { 0.4 };
+                vec![
+                    tool_button("pg-prev", IconName::ChevronLeft, "Previous page", false)
+                        .opacity(dim(data.page > 0))
+                        .when(data.page > 0, |b| {
+                            b.on_click(cx.listener(|this, _, _, cx| this.change_page(-1, cx)))
+                        })
+                        .into_any_element(),
+                    div()
+                        .px_1()
+                        .text_xs()
+                        .text_color(rgb(MUTED))
+                        .child(if loaded_rows == 0 {
+                            "no rows".to_owned()
+                        } else {
+                            format!("{first}–{}", first + loaded_rows - 1)
+                        })
+                        .into_any_element(),
+                    tool_button("pg-next", IconName::ChevronRight, "Next page", false)
+                        .opacity(dim(truncated))
+                        .when(truncated, |b| {
+                            b.on_click(cx.listener(|this, _, _, cx| this.change_page(1, cx)))
+                        })
+                        .into_any_element(),
+                    separator().into_any_element(),
+                    tool_button("row-add", IconName::Plus, "Add row", false)
+                        .opacity(dim(editable))
+                        .when(editable, |b| {
+                            b.on_click(cx.listener(|this, _, window, cx| this.add_row(window, cx)))
+                        })
+                        .into_any_element(),
+                    tool_button("row-del", IconName::Minus, "Delete selected row", false)
+                        .opacity(dim(editable && tab.selected_row.is_some()))
+                        .when(editable && tab.selected_row.is_some(), |b| {
+                            b.on_click(cx.listener(|this, _, _, cx| this.delete_selected(cx)))
+                        })
+                        .into_any_element(),
+                    tool_button("row-submit", IconName::Check, "Submit changes", pending > 0)
+                        .opacity(dim(pending > 0))
+                        .when(pending > 0, |b| {
+                            b.on_click(cx.listener(|this, _, _, cx| this.submit_edits(cx)))
+                        })
+                        .into_any_element(),
+                    tool_button("row-revert", IconName::Undo2, "Revert changes", false)
+                        .opacity(dim(pending > 0))
+                        .when(pending > 0, |b| {
+                            b.on_click(cx.listener(|this, _, _, cx| this.revert_edits(cx)))
+                        })
+                        .into_any_element(),
+                    div()
+                        .px_1()
+                        .text_xs()
+                        .text_color(rgb(ACCENT))
+                        .child(if pending > 0 {
+                            format!("{pending} pending")
+                        } else {
+                            String::new()
+                        })
+                        .into_any_element(),
+                ]
+            }
+        };
         let toolbar = div()
             .h(px(32.))
             .flex_shrink_0()
@@ -2858,6 +3369,7 @@ impl Workspace {
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.run_active(cx))),
             )
+            .children(edit_controls)
             .child(div().flex_1())
             .child(
                 chip("copy-csv")
@@ -2876,6 +3388,51 @@ impl Workspace {
                     .when(has_result, |d| d.on_click(Self::on_act(cx, Act::ExportCsv))),
             );
 
+        let filters = tab.data.as_ref().map(|data| {
+            let id = tab.id;
+            div()
+                .flex_shrink_0()
+                .px_2()
+                .py_1()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .border_b_1()
+                .border_color(rgb(GRID_LINE))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .w(px(70.))
+                                .text_xs()
+                                .text_color(rgb(MUTED))
+                                .child("WHERE"),
+                        )
+                        .child(div().flex_1().child(Input::new(&data.filter)))
+                        .child(
+                            div()
+                                .w(px(70.))
+                                .text_xs()
+                                .text_color(rgb(MUTED))
+                                .child("ORDER BY"),
+                        )
+                        .child(div().w(px(260.)).child(Input::new(&data.order)))
+                        .child(
+                            tool_button("filter-apply", IconName::Play, "Apply filter  ↵", false)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.reload_table(id, true, cx)
+                                })),
+                        ),
+                )
+                .children(
+                    data.error
+                        .clone()
+                        .map(|e| div().text_xs().text_color(rgb(ERROR)).child(e)),
+                )
+        });
         let area = div().id("grid").flex_1().min_h_0().overflow_scroll();
         let Some(result) = &tab.result else {
             return div()
@@ -2883,6 +3440,7 @@ impl Workspace {
                 .min_h_0()
                 .flex()
                 .flex_col()
+                .children(filters)
                 .child(toolbar)
                 .child(area.p_4().text_color(rgb(FAINT)).child(if tab.running {
                     "Running query…"
@@ -2955,17 +3513,39 @@ impl Workspace {
             .font_family(MONO_FONT)
             .text_xs()
             .child(header);
-        for (position, row_index) in tab.order().into_iter().enumerate() {
-            let row = &result.rows[row_index];
+        let loaded = result.rows.len();
+        let mut indices = tab.order();
+        if let Some(data) = &tab.data {
+            indices.extend(loaded..loaded + data.added.len());
+        }
+        for (position, row_index) in indices.into_iter().enumerate() {
+            let empty = Vec::new();
+            let row: &Vec<String> = if row_index < loaded {
+                &result.rows[row_index]
+            } else {
+                tab.data
+                    .as_ref()
+                    .and_then(|d| d.added.get(row_index - loaded))
+                    .unwrap_or(&empty)
+            };
             let selected = tab.selected_row == Some(row_index);
+            let is_deleted = tab
+                .data
+                .as_ref()
+                .is_some_and(|d| d.deleted.contains(&row_index));
+            let is_added = row_index >= loaded;
             let mut line = div()
                 .id(("row", row_index))
                 .flex()
                 .h(px(26.))
                 .border_b_1()
                 .border_color(rgb(GRID_LINE))
+                .when(is_added, |d| d.bg(rgb(0x1f3326)))
+                .when(is_deleted, |d| d.bg(rgb(0x3a2326)).opacity(0.7))
                 .when(selected, |d| d.bg(rgb(SELECTED)))
-                .when(!selected, |d| d.hover(|s| s.bg(rgb(0x26282c))))
+                .when(!selected && !is_added && !is_deleted, |d| {
+                    d.hover(|s| s.bg(rgb(0x26282c)))
+                })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if let Some(tab) = this.tabs.get_mut(this.active) {
                         tab.selected_row = Some(row_index);
@@ -2980,8 +3560,38 @@ impl Workspace {
                         .border_color(rgb(GRID_LINE))
                         .child((position + 1).to_string()),
                 );
-            for (column, (value, width)) in row.iter().zip(&widths).enumerate() {
+            for (column, (original, width)) in row.iter().zip(&widths).enumerate() {
+                let edited = tab
+                    .data
+                    .as_ref()
+                    .and_then(|d| d.edits.get(&(row_index, column)));
+                let value = edited.unwrap_or(original);
+                let editing_here = tab
+                    .data
+                    .as_ref()
+                    .is_some_and(|d| d.editing == Some((row_index, column)));
+                let can_edit = tab.data.is_some();
+                if editing_here {
+                    line = line.child(
+                        grid_cell(*width)
+                            .border_r_1()
+                            .border_color(rgb(ACCENT))
+                            .px_0()
+                            .child(Input::new(&tab.data.as_ref().unwrap().cell).appearance(false)),
+                    );
+                    continue;
+                }
                 let cell = grid_cell(*width)
+                    .id(("cell", row_index * 4096 + column))
+                    .when(edited.is_some(), |d| d.bg(rgb(0x2b3a2b)))
+                    .when(can_edit, |d| {
+                        d.on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                            if event.click_count() >= 2 {
+                                this.commit_active_cell(cx);
+                                this.start_edit(row_index, column, window, cx);
+                            }
+                        }))
+                    })
                     .border_r_1()
                     .border_color(rgb(GRID_LINE))
                     .on_mouse_down(
@@ -3024,6 +3634,7 @@ impl Workspace {
             .min_h_0()
             .flex()
             .flex_col()
+            .children(filters)
             .child(toolbar)
             .child(area.child(grid))
     }
@@ -3132,17 +3743,29 @@ impl Render for Workspace {
                 .min_w_0()
                 .child(self.tab_bar(cx))
                 .child(self.editor_toolbar(tab, cx))
-                .child(
-                    div().flex_1().min_h_0().overflow_hidden().child(
-                        Editor::new(&tab.editor)
-                            .h_full()
-                            .bordered(false)
-                            .readonly(tab.kind == TabKind::Ddl)
-                            .aria_label("SQL editor"),
-                    ),
-                )
-                .when(self.show_results && tab.kind != TabKind::Ddl, |d| {
-                    d.child(self.results(tab, cx))
+                .when(tab.data.is_none(), |d| {
+                    d.child(
+                        div().flex_1().min_h_0().overflow_hidden().child(
+                            Editor::new(&tab.editor)
+                                .h_full()
+                                .bordered(false)
+                                .readonly(tab.kind == TabKind::Ddl)
+                                .aria_label("SQL editor"),
+                        ),
+                    )
+                    .when(self.show_results && tab.kind != TabKind::Ddl, |d| {
+                        d.child(self.results(tab, cx))
+                    })
+                })
+                .when(tab.data.is_some(), |d| {
+                    d.child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .flex()
+                            .flex_col()
+                            .child(self.grid(tab, cx)),
+                    )
                 })
                 .into_any_element(),
         };
@@ -3189,6 +3812,8 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &Cancel, window, cx| {
                 if this.menu.is_some() || this.modal.is_some() {
                     this.close_overlay(window, cx);
+                } else {
+                    this.cancel_edit(cx);
                 }
             }))
             .child(self.title_bar(cx))
